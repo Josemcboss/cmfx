@@ -12,9 +12,15 @@ public struct Stub: Equatable, Sendable {
     /// The highest package abi_minor it takes; nil on stub 1.
     public var abiMinor: UInt8?
 
-    public init(version: UInt32, abiMinor: UInt8?) {
-        (self.version, self.abiMinor) = (version, abiMinor)
+    /// 1: Watch Pro 2 (its stub doesn't say), 2: Watch 3 Pro (the reply's seventh byte).
+    public var model: UInt8
+
+    public init(version: UInt32, abiMinor: UInt8?, model: UInt8 = 1) {
+        (self.version, self.abiMinor, self.model) = (version, abiMinor, model)
     }
+
+    /// The Watch 3 Pro's stock firmware takes 0x90A2 for Do Not Disturb, so its stub reads DATA on another opcode.
+    var dataCommand: UInt16 { model == 2 ? Cmd.dataWp3 : Cmd.data }
 }
 
 public struct LoaderState: Equatable, Sendable {
@@ -30,11 +36,13 @@ public struct LoaderState: Equatable, Sendable {
     }
 }
 
-/// `status ‖ version:u32le ‖ abi_minor`; an older stub reads 0xFE as a bad slot (`01`).
+/// `status ‖ version:u32le ‖ abi_minor [‖ model]`; an older stub reads 0xFE as a bad slot (`01`).
 public func parseStubReply(_ r: Data) -> Stub? {
     if r.first == Status.badRequest.rawValue { return Stub(version: 1, abiMinor: nil) }
-    guard r.count == 6, r.first == Status.ok.rawValue else { return nil }
-    return Stub(version: r.le(UInt32.self, at: 1), abiMinor: r[r.startIndex + 5])
+    guard r.count == 6 || r.count == 7, r.first == Status.ok.rawValue else { return nil }
+    let model = r.count == 7 ? r[r.startIndex + 6] : 1
+    guard model == 1 || model == 2 else { return nil }
+    return Stub(version: r.le(UInt32.self, at: 1), abiMinor: r[r.startIndex + 5], model: model)
 }
 
 /// nil: no stub answered (stock firmware, or a stub without K, anything before fw-wp2.bin of 2026-11-13).

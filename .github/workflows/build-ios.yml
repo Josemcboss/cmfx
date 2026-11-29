@@ -47,6 +47,21 @@ jobs:
         run: bash ios/WABridge/build.sh
       - name: XcodeGen
         run: brew install xcodegen xcbeautify
+      # the Watch 3 Pro App Loader, built from source (no binaries in the repo): upstream's port plus the font32M path
+      - name: Watch 3 Pro App Loader
+        run: |
+          sdk="$RUNNER_TEMP/wp3-sdk"
+          git clone -q https://github.com/fmctools/cmf-watch-sdk "$sdk"
+          git -C "$sdk" checkout -q eecc4a59e751e089332f98818bea44efa7dfb61d
+          git -C "$sdk" apply "$GITHUB_WORKSPACE/ios/wp3-font32m.patch"
+          (cd "$sdk/fw" && rustup target add thumbv7em-none-eabi && rustup component add llvm-tools &&
+            cargo build --release -p wp2-loader --features wp3 --target-dir target/wp3)
+          bin="$(cd "$sdk/fw" && rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
+          elf="$sdk/fw/target/wp3/thumbv7em-none-eabi/release/wp2-loader"
+          "$bin/llvm-objcopy" -O binary --set-section-flags .data=alloc,load,contents "$elf" "$sdk/loader-wp3.bin"
+          command -v uv >/dev/null || brew install uv
+          (cd "$sdk" && uv run --locked wp2apps pack loader-wp3.bin --elf "$elf" --kind loader --model wp3             --name loader --version 1 --output "$RUNNER_TEMP/loader-wp3.wp2app")
+          echo "CMFX_LOADER=$RUNNER_TEMP/loader-wp3.wp2app" >> "$GITHUB_ENV"
       - name: Build
         env:
           BUILD_NUMBER: ${{ github.run_number }}

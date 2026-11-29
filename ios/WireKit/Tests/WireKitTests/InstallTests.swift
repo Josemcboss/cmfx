@@ -18,7 +18,7 @@ final class FakeInstaller: Requester, @unchecked Sendable {
             if payload.first == stubSlot { return stub }
             return Data([0]) + (used[Int(payload[payload.startIndex])] ?? Data())
         case Cmd.begin: return Data([beginStatus.rawValue])
-        case Cmd.data:
+        case Cmd.data, Cmd.dataWp3:
             written = Int(payload.le(UInt32.self, at: 0)) + payload.count - 4
             var r = Data([0])
             r.le(UInt32(written))
@@ -52,6 +52,21 @@ let header = hex(pkg.info_reply_hex).dropFirst()
     let writes = f.calls.filter { $0.0 != Cmd.info }
     #expect(writes.map(\.1) == [hex(pkg.begin_hex)] + pkg.data_hex.map(hex) + [hex(pkg.end_hex)])
     #expect(seen.last == 1)
+}
+
+@Test func watch3ProSendsDataOnItsOwnOpcode() async throws {
+    let f = FakeInstaller()
+    f.stub = Data([0, 10, 0, 0, 0, 3, 2])
+    _ = try await install(f, package: hex(pkg.hex)) { _ in }
+    #expect(f.calls.filter { $0.0 == Cmd.dataWp3 }.map(\.1) == pkg.data_hex.map(hex))
+    #expect(!f.calls.contains { $0.0 == Cmd.data }, "0x90A2 is Do Not Disturb there")
+}
+
+@Test func unknownModelSendsNothing() async throws {
+    let f = FakeInstaller()
+    f.stub = Data([0, 10, 0, 0, 0, 3, 9])
+    await #expect(throws: InstallError.refused(0)) { try await install(f, package: hex(pkg.hex)) { _ in } }
+    #expect(f.calls.allSatisfy { $0.0 == Cmd.info })
 }
 
 @Test func picksSameNameSlot() async throws {

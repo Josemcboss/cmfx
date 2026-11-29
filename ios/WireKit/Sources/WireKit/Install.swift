@@ -8,9 +8,12 @@ public let loaderSlot = 0xFF
 /// cmf-watch-sdk main is another change).
 public func appSlots(stub: UInt32) -> Int { stub >= 8 ? 16 : 8 }
 
-/// The stub's release from INFO on 0xFE; 1 when the reply doesn't say.
-public func stubVersion(_ s: Requester) async throws -> UInt32 {
-    parseStubReply(try await s.call(Cmd.info, Data([stubSlot])))?.version ?? 1
+/// The stub from INFO on 0xFE. A reply this build can't read is refused: guessing the model would pick the wrong
+/// DATA opcode.
+func readStub(_ s: Requester) async throws -> Stub {
+    let r = try await s.call(Cmd.info, Data([stubSlot]))
+    guard let stub = parseStubReply(r) else { throw InstallError.refused(r.first ?? 0xFF) }
+    return stub
 }
 let headerSize = 64, dataMax = 128
 
@@ -73,11 +76,12 @@ public func installed(_ s: Requester, slots: Int) async throws -> [Int: PackageH
 /// (kind 1) into slot L; returns the slot. `busy` while that app (or the loader's menu) runs on the watch.
 public func install(_ s: Requester, package: Data, progress: @Sendable (Double) -> Void) async throws -> Int {
     guard let pkg = parseHeader(package), pkg.kind == 0 || pkg.kind == 1 else { throw InstallError.notAPackage }
+    let stub = try await readStub(s)
     let slot: Int
     if pkg.kind == 1 {
         slot = loaderSlot
     } else {
-        let slots = appSlots(stub: try await stubVersion(s))
+        let slots = appSlots(stub: stub.version)
         let used = try await installed(s, slots: slots)
         guard let free = used.first(where: { $0.key < slots && $0.value.name == pkg.name })?.key
             ?? (0..<slots).first(where: { used[$0] == nil }) else { throw InstallError.noFreeSlot(slots: slots) }
@@ -92,7 +96,7 @@ public func install(_ s: Requester, package: Data, progress: @Sendable (Double) 
         d.le(UInt32(off))
         let end = min(off + dataMax, package.count)
         d += package[package.startIndex + off..<package.startIndex + end]
-        let r = try check(try await s.call(Cmd.data, d))
+        let r = try check(try await s.call(stub.dataCommand, d))
         guard r.count == 4, r.le(UInt32.self, at: 0) == UInt32(end) else { throw InstallError.refused(0xFE) }
         progress(Double(end) / Double(package.count))
     }

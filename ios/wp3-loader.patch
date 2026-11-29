@@ -1,0 +1,442 @@
+diff --git a/fw/wp2-core/src/fs.rs b/fw/wp2-core/src/fs.rs
+index 12ad993..dab8e6f 100644
+--- a/fw/wp2-core/src/fs.rs
++++ b/fw/wp2-core/src/fs.rs
+@@ -7,6 +7,8 @@ pub type File = [u8; 0x2C];
+ pub const READ: u8 = 1;
+ pub const WRITE: u8 = 2;
+ pub const CREATE: u8 = 0x10;
++/// Zephyr FS_O_APPEND: every write goes to the end.
++pub const APPEND: u8 = 0x20;
+ const ENOTSUP: i32 = -134;
+ 
+ fn terminated(path: &[u8]) -> bool {
+diff --git a/fw/wp2-core/src/layout.rs b/fw/wp2-core/src/layout.rs
+index 352a172..bcd0be0 100644
+--- a/fw/wp2-core/src/layout.rs
++++ b/fw/wp2-core/src/layout.rs
+@@ -38,6 +38,11 @@ pub fn slot_path(slot: u8, tmp: bool) -> [u8; 24] {
+     file_path(slot, if tmp { b"tmp" } else { b"pkg" })
+ }
+ 
++// which app the slot's named files (FILE: N_<name>) belong to: its package name (the loader's owner.rs)
++pub fn owner_path(slot: u8) -> [u8; 24] {
++    file_path(slot, b"own")
++}
++
+ // the app's data file (docs/abi-1.1.md, Storage): N.dat, and N.new while a save is in flight
+ pub fn data_path(slot: u8, new: bool) -> [u8; 24] {
+     file_path(slot, if new { b"new" } else { b"dat" })
+diff --git a/fw/wp2-core/src/lvcmd.rs b/fw/wp2-core/src/lvcmd.rs
+index 374fdd1..7839e70 100644
+--- a/fw/wp2-core/src/lvcmd.rs
++++ b/fw/wp2-core/src/lvcmd.rs
+@@ -645,6 +645,42 @@ pub const MEDIA_PAUSE: u8 = 2;
+ pub const MEDIA_PREV: u8 = 3;
+ pub const MEDIA_NEXT: u8 = 4;
+ 
++/// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
++/// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `ptr: u32, cap: u32`
++/// LE (a buffer in the app block) → bytes read; 2 write (replaces), 3 append, rest = the data → bytes written;
++/// 4 delete. Names: 1..=FILE_NAME_MAX of `[a-z0-9_.]`. On an older loader op 0x16 is `Malformed` (-22).
++#[derive(Debug, PartialEq)]
++pub enum FileCmd<'a> {
++    Read { name: &'a [u8], skip: u32 },
++    Write { name: &'a [u8], data: &'a [u8], append: bool },
++    Delete { name: &'a [u8] },
++    /// The stock emoji font (`/NAND:C/emoji28.font`, read-only: the 52 emoji the stock notifications draw), from
++    /// byte `skip`. Op 5 with the name `emoji`; an older loader refuses it (-22).
++    Emoji { skip: u32 },
++}
++
++pub const FILE_NAME_MAX: usize = 20;
++
++pub fn file(buf: &[u8]) -> Option<FileCmd<'_>> {
++    let [0x16, 0, 0, 0, cmd, n, rest @ ..] = buf else { return None };
++    let n = usize::from(*n);
++    if n == 0 || n > FILE_NAME_MAX || rest.len() < n {
++        return None;
++    }
++    let (name, rest) = rest.split_at(n);
++    if !name.iter().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.')) || name[0] == b'.' {
++        return None;
++    }
++    let u = |i: usize| u32::from_le_bytes([rest[i], rest[i + 1], rest[i + 2], rest[i + 3]]);
++    match cmd {
++        1 if rest.len() >= 4 => Some(FileCmd::Read { name, skip: u(0) }),
++        2 | 3 => Some(FileCmd::Write { name, data: rest, append: *cmd == 3 }),
++        4 if rest.is_empty() => Some(FileCmd::Delete { name }),
++        5 if rest.len() >= 4 && name == b"emoji" => Some(FileCmd::Emoji { skip: u(0) }),
++        _ => None,
++    }
++}
++
+ /// MEDIA_KEY record (op 0x16, handle 0, payload `[cmd]`, cmd 1 play, 2 pause, 3 previous, 4 next, 5 volume up,
+ /// 6 volume down), alone in a batch (docs/abi-1.4.md, "Music"). On an older loader op 0x16 is `Malformed` (-22);
+ /// the loaders of 2026-11-16 to 2026-11-19 answer `-22` to 5 and 6.
+@@ -737,6 +773,32 @@ pub fn media_info(buf: &[u8; 0x82]) -> (&[u8], &[u8]) {
+     (field(&buf[..0x40]), field(&buf[0x41..0x81]))
+ }
+ 
++#[cfg(test)]
++mod file_tests {
++    use super::*;
++
++    #[test]
++    fn file_records() {
++        let mut r = std::vec![0x16, 0, 0, 0, 1, 3, b'a', b'_', b'1'];
++        r.extend(4096u32.to_le_bytes());
++        r.extend([0; 32]);
++        assert_eq!(file(&r), Some(FileCmd::Read { name: b"a_1", skip: 4096 }));
++        assert_eq!(file(&[0x16, 0, 0, 0, 3, 1, b't', 9, 9]), Some(FileCmd::Write { name: b"t", data: &[9, 9], append: true }));
++        assert_eq!(file(&[0x16, 0, 0, 0, 4, 2, b'm', b'p']), Some(FileCmd::Delete { name: b"mp" }));
++        let mut e = std::vec![0x16, 0, 0, 0, 5, 5];
++        e.extend_from_slice(b"emoji");
++        e.extend_from_slice(&16u32.to_le_bytes());
++        assert_eq!(file(&e), Some(FileCmd::Emoji { skip: 16 }));
++        e[6] = b'x';
++        assert_eq!(file(&e), None);
++        // no paths, no hidden names, no upper case, no empty names
++        assert_eq!(file(&[0x16, 0, 0, 0, 4, 2, b'.', b'.']), None);
++        assert_eq!(file(&[0x16, 0, 0, 0, 4, 3, b'a', b'/', b'b']), None);
++        assert_eq!(file(&[0x16, 0, 0, 0, 4, 1, b'A']), None);
++        assert_eq!(file(&[0x16, 0, 0, 0, 4, 0]), None);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/fw/wp2-core/src/port.rs b/fw/wp2-core/src/port.rs
+index 19baa6e..64804da 100644
+--- a/fw/wp2-core/src/port.rs
++++ b/fw/wp2-core/src/port.rs
+@@ -73,6 +73,7 @@ mod target {
+     pub const READ: u8 = 1;
+     pub const WRITE: u8 = 2;
+     pub const CREATE: u8 = 0x10;
++    pub const APPEND: u8 = 0x20;
+     const ENOTSUP: i32 = -134;
+ 
+     fn terminated(path: &[u8]) -> bool {
+diff --git a/fw/wp2-loader/src/app.rs b/fw/wp2-loader/src/app.rs
+index ef87cf4..fba1a48 100644
+--- a/fw/wp2-loader/src/app.rs
++++ b/fw/wp2-loader/src/app.rs
+@@ -83,6 +83,8 @@ pub fn launch(slot: u8) -> Result<(), i32> {
+     POLLED_AT.store(millis(), Ordering::Relaxed);
+     motor::reset();
+     QUEUE.clear();
++    // the slot's named files are this app's (another app's that were there go)
++    crate::owner::adopt(slot, &h.name);
+     svc::start(slot, h.abi_minor);
+     ui::canvas().fill_rect(0, 0, 466, 466, 0);
+     ui::PENDING.store(gfx::EMPTY, Ordering::Relaxed);
+diff --git a/fw/wp2-loader/src/lv.rs b/fw/wp2-loader/src/lv.rs
+index 75a4a26..4a737f3 100644
+--- a/fw/wp2-loader/src/lv.rs
++++ b/fw/wp2-loader/src/lv.rs
+@@ -164,6 +164,10 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
+     if lvcmd::page_query(unsafe { core::slice::from_raw_parts(buf, len) }) {
+         return crate::app::ON_PAGE.load(Ordering::Acquire) as i32;
+     }
++    if let Some(cmd) = lvcmd::file(unsafe { core::slice::from_raw_parts(buf, len) }) {
++        // a read lands in the record itself, which lies in the app block (checked above)
++        return crate::svc::file(cmd, (buf as *mut u8, len));
++    }
+     if let Some(rec) = lvcmd::widget(unsafe { core::slice::from_raw_parts(buf, len) }) {
+         // a v2 record the running stub cannot draw (or a malformed one): -22, so the app falls back to v1
+         if !wp2_core::widget::accepts(rec, crate::plat::stub_ram().version()) {
+@@ -548,6 +552,9 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
+     }
+     let mut path = *b"/NAND:A/fontXXX.font\0";
+     path[12..15].copy_from_slice(FONT_NAMES[font]);
++    if cfg!(feature = "wp3") && FONT_NAMES[font] == b"32M" {
++        path[6] = b'B'; // the Watch 3 Pro keeps font32M alone on that volume
++    }
+     if stock!(LVGL_BITMAP_FONT_OPEN, fn(*mut u32, *const u8) -> i32)(f, path.as_ptr()) != 0 {
+         s.fonts[slot] = unsafe { (LV_FONT_DEFAULT as *const [u32; 8]).read() };
+         return Err(E_FONT);
+diff --git a/fw/wp2-loader/src/main.rs b/fw/wp2-loader/src/main.rs
+index 9835914..e8f390b 100644
+--- a/fw/wp2-loader/src/main.rs
++++ b/fw/wp2-loader/src/main.rs
+@@ -21,6 +21,8 @@ mod media;
+ mod music;
+ mod menu;
+ #[cfg(target_os = "none")]
++mod owner;
++#[cfg(target_os = "none")]
+ mod motor; #[cfg(target_os = "none")] mod plat;
+ #[cfg(target_os = "none")]
+ mod storage;
+diff --git a/fw/wp2-loader/src/menu.rs b/fw/wp2-loader/src/menu.rs
+index bd1bfc7..28cb8f3 100644
+--- a/fw/wp2-loader/src/menu.rs
++++ b/fw/wp2-loader/src/menu.rs
+@@ -57,6 +57,7 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+     use crate::plat::fs; use wp2_core::layout::slot_path;
+     let mut found: [(Option<Entry>, *mut u8); ROWS] = [(None, core::ptr::null_mut()); ROWS];
+     let mut n = 0;
++    let mut present = 0u16;
+     let mut file: fs::File = [0; 0x2C];
+     // a stub before 8 takes slots 0..7 only: 8.pkg..F.pkg left by a newer stub are not its apps
+     for slot in 0..crate::plat::stub_ram().slots() {
+@@ -66,6 +67,8 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+         let mut raw = [0u8; HEADER_SIZE];
+         let ok = fs::read_exact(&mut file, &mut raw);
+         if let Some(mut e) = entry(slot, &raw).filter(|_| ok) {
++            present |= 1 << slot;
++            crate::owner::adopt(slot, &e.name);
+             let mut desc = [0u8; wp2_core::pkg::ICON_DESC];
+             if fs::read_exact(&mut file, &mut desc) {
+                 let icon = lv::read_icon(&mut file, &desc, e.size);
+@@ -83,6 +86,8 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+         }
+         fs::close(&mut file);
+     }
++    // the named files of apps since removed
++    crate::owner::sweep(present, crate::plat::stub_ram().slots());
+     let order = order();
+     // ponytail: insertion sort, core's sort costs ~7 KiB of the 64 KiB loader region
+     for i in 1..n {
+diff --git a/fw/wp2-loader/src/owner.rs b/fw/wp2-loader/src/owner.rs
+new file mode 100644
+index 0000000..a087d25
+--- /dev/null
++++ b/fw/wp2-loader/src/owner.rs
+@@ -0,0 +1,102 @@
++// An app's named files (FILE: `/NAND:/wp2apps/<d>_<name>`, svc::file) belong to the app that wrote them, not to the
++// slot: `<d>.own` holds that app's package name. The stub's DELETE and END clear `.dat`, `.wgt` and the start blob
++// but know nothing of named files, so the loader settles it:
++// - `adopt` when an app starts (svc::start) and for each app the menu lists: no marker → this app's (files kept, as
++//   for files written before markers); the same name → kept (an update of the same app); another name → the old
++//   app's files deleted, the marker rewritten.
++// - `sweep` when the menu lists the apps: a marker in a slot with no app → its files and the marker deleted.
++use crate::plat::{fs, stock};
++use wp2_core::layout::{owner_path, DIR};
++
++/// The slot's app now is `name` (its package header's name field, NUL-padded).
++pub fn adopt(slot: u8, name: &[u8; 24]) {
++    let path = owner_path(slot);
++    let mut f: fs::File = [0; 0x2C];
++    let mut was = [0u8; 24];
++    if fs::open(&mut f, &path, fs::READ) >= 0 {
++        let ok = fs::read_exact(&mut f, &mut was);
++        fs::close(&mut f);
++        if ok && &was == name {
++            return;
++        }
++        if ok {
++            delete_files(1 << slot);
++        }
++    }
++    fs::unlink(&path);
++    if fs::open(&mut f, &path, fs::WRITE | fs::CREATE) >= 0 {
++        fs::write(&mut f, name);
++        fs::close(&mut f);
++    }
++}
++
++/// The menu found apps in the slots of `present` (bits): the named files of a slot left empty go.
++pub fn sweep(present: u16, slots: u8) {
++    let mut f: fs::File = [0; 0x2C];
++    let mut gone = 0u16;
++    for slot in 0..slots.min(16) {
++        if present >> slot & 1 == 0 && fs::open(&mut f, &owner_path(slot), fs::READ) >= 0 {
++            fs::close(&mut f);
++            fs::unlink(&owner_path(slot));
++            gone |= 1 << slot;
++        }
++    }
++    if gone != 0 {
++        delete_files(gone);
++    }
++}
++
++const BATCH: usize = 4;
++const NAME: usize = 24;
++
++/// Deletes `<d>_*` for each slot d in `slots` (bits): a directory pass collects up to BATCH names, they go, again
++/// till a pass finds none (no unlink while the directory is open).
++fn delete_files(slots: u16) {
++    type Open = extern "C" fn(*mut u32, *const u8) -> i32;
++    type Read = extern "C" fn(*mut u32, *mut u32) -> i32;
++    type Close = extern "C" fn(*mut u32) -> i32;
++    let open: Open = unsafe { core::mem::transmute(stock::FS_OPENDIR as usize) };
++    let read: Read = unsafe { core::mem::transmute(stock::FS_READDIR as usize) };
++    let close: Close = unsafe { core::mem::transmute(stock::FS_CLOSEDIR as usize) };
++    let dir_len = DIR.len() - 1;
++    // a pass at most per file and slot's worth: never loops for good on a file that won't go
++    for _ in 0..64 {
++        let mut names = [[0u8; NAME]; BATCH];
++        let mut n = 0;
++        let mut dir = [0u32; 4];
++        if open(dir.as_mut_ptr(), DIR.as_ptr()) < 0 {
++            return;
++        }
++        let mut entry = [0u32; 67]; // 0x10C: the Watch 3 Pro adds date/time at +0x108
++        while n < BATCH && read(dir.as_mut_ptr(), entry.as_mut_ptr()) >= 0 {
++            let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), 264) };
++            let len = raw[1..257].iter().position(|&c| c == 0).unwrap_or(256);
++            if len == 0 {
++                break;
++            }
++            let name = &raw[1..1 + len];
++            let d = match name[0] {
++                c @ b'0'..=b'9' => c - b'0',
++                c @ b'A'..=b'F' => c - b'A' + 10,
++                _ => continue,
++            };
++            if len >= 3 && len < NAME && name[1] == b'_' && slots >> d & 1 != 0 {
++                names[n][..len].copy_from_slice(name);
++                n += 1;
++            }
++        }
++        close(dir.as_mut_ptr());
++        if n == 0 {
++            return;
++        }
++        for name in &names[..n] {
++            let len = name.iter().position(|&c| c == 0).unwrap_or(NAME);
++            // "/NAND:/wp2apps/" + name + NUL
++            let mut path = [0u8; 48];
++            path[..dir_len].copy_from_slice(&DIR[..dir_len]);
++            path[dir_len] = b'/';
++            path[dir_len + 1..dir_len + 1 + len].copy_from_slice(&name[..len]);
++            fs::unlink(&path);
++        }
++    }
++}
+diff --git a/fw/wp2-loader/src/plat.rs b/fw/wp2-loader/src/plat.rs
+index b051525..811babc 100644
+--- a/fw/wp2-loader/src/plat.rs
++++ b/fw/wp2-loader/src/plat.rs
+@@ -276,7 +276,7 @@ mod wp3 {
+     pub mod fs {
+         use super::M;
+         use wp2_core::port;
+-        pub use wp2_core::port::{File, CREATE, READ, WRITE};
++        pub use wp2_core::port::{File, APPEND, CREATE, READ, WRITE};
+ 
+         pub fn open(file: &mut File, path: &[u8], flags: u8) -> i32 {
+             port::open(M, file, path, flags)
+diff --git a/fw/wp2-loader/src/svc.rs b/fw/wp2-loader/src/svc.rs
+index 7b7689c..8a76127 100644
+--- a/fw/wp2-loader/src/svc.rs
++++ b/fw/wp2-loader/src/svc.rs
+@@ -53,6 +53,7 @@ pub fn start(slot: u8, abi_minor: u8) {
+ 
+ // UI thread, app thread aborted
+ pub fn stop() {
++    file_close();
+     KEEP_ON.store(false, Ordering::Relaxed);
+     wake(false);
+     if channel() {
+@@ -253,3 +254,106 @@ pub extern "C" fn keep_screen_on(on: bool) -> i32 {
+     KEEP_ON.store(on, Ordering::Relaxed);
+     0
+ }
++
++struct Reader {
++    f: fs::File,
++    path: [u8; 48],
++    pos: usize,
++    open: bool,
++}
++
++static mut READER: Reader = Reader { f: [0; 0x2C], path: [0; 48], pos: 0, open: false };
++
++/// Closes the file a FILE read left open: before a write, and when the app ends.
++pub fn file_close() {
++    let rd = unsafe { &mut *core::ptr::addr_of_mut!(READER) };
++    if rd.open {
++        fs::close(&mut rd.f);
++        rd.open = false;
++    }
++}
++
++/// App thread (lv_submit FILE, wp2-core lvcmd::file): `/NAND:/wp2apps/<slot>_<name>`. A read lands in the batch
++/// buffer (`batch`). NAND is written synchronously, like `save`.
++pub fn file(cmd: wp2_core::lvcmd::FileCmd, batch: (*mut u8, usize)) -> i32 {
++    use wp2_core::lvcmd::FileCmd;
++    let Some(slot) = slot() else { return E_RANGE };
++    let name = match cmd {
++        FileCmd::Read { name, .. } | FileCmd::Write { name, .. } | FileCmd::Delete { name } => name,
++        FileCmd::Emoji { .. } => b"emoji",
++    };
++    // "/NAND:/wp2apps/" + slot hex + "_" + name + NUL
++    let mut path = [0u8; 48];
++    let dir = &wp2_core::layout::DIR[..wp2_core::layout::DIR.len() - 1];
++    path[..dir.len()].copy_from_slice(dir);
++    let mut n = dir.len();
++    path[n] = b'/';
++    path[n + 1] = b"0123456789ABCDEF"[usize::from(slot & 15)];
++    path[n + 2] = b'_';
++    n += 3;
++    path[n..n + name.len()].copy_from_slice(name);
++    if matches!(cmd, FileCmd::Emoji { .. }) {
++        // the stock's own emoji, read in place: nothing is copied or written
++        const EMOJI: &[u8] = b"/NAND:C/emoji28.font";
++        path = [0; 48];
++        path[..EMOJI.len()].copy_from_slice(EMOJI);
++    }
++    let mut f: fs::File = [0; 0x2C];
++    if !matches!(cmd, FileCmd::Read { .. } | FileCmd::Emoji { .. }) {
++        file_close();
++    }
++    match cmd {
++        FileCmd::Read { skip, .. } | FileCmd::Emoji { skip } => {
++            // the batch buffer itself takes the bytes (lv::submit checked it lies in the app block)
++            let out = unsafe { core::slice::from_raw_parts_mut(batch.0, batch.1) };
++            let rd = unsafe { &mut *core::ptr::addr_of_mut!(READER) };
++            // the stock fs table has no seek: the last file read stays open, so chunk after chunk is linear
++            if !(rd.open && rd.path == path && rd.pos == skip as usize) {
++                if rd.open {
++                    fs::close(&mut rd.f);
++                }
++                rd.open = false;
++                let rc = fs::open(&mut rd.f, &path, fs::READ);
++                if rc < 0 {
++                    return rc;
++                }
++                rd.open = true;
++                rd.path = path;
++                rd.pos = 0;
++                let mut left = skip as usize;
++                while left > 0 {
++                    let k = left.min(out.len());
++                    let r = fs::read(&mut rd.f, &mut out[..k]);
++                    if r <= 0 {
++                        return 0;
++                    }
++                    left -= r as usize;
++                    rd.pos += r as usize;
++                }
++            }
++            let mut got = 0;
++            while got < out.len() {
++                let r = fs::read(&mut rd.f, &mut out[got..]);
++                if r <= 0 {
++                    break;
++                }
++                got += r as usize;
++            }
++            rd.pos += got;
++            got as i32
++        }
++        FileCmd::Write { data, append, .. } => {
++            if !append {
++                fs::unlink(&path);
++            }
++            let rc = fs::open(&mut f, &path, fs::WRITE | fs::CREATE | if append { fs::APPEND } else { 0 });
++            if rc < 0 {
++                return rc;
++            }
++            let w = fs::write(&mut f, data);
++            fs::close(&mut f);
++            w
++        }
++        FileCmd::Delete { .. } => fs::unlink(&path),
++    }
++}

@@ -785,6 +785,46 @@ index 9835914..e3be211 100644
          crate::music::tick();
          hold_face(app::running() && m.page.is_none());
          if app::running() {
+diff --git a/fw/wp2-loader/src/media.rs b/fw/wp2-loader/src/media.rs
+index 7a38912..89a3718 100644
+--- a/fw/wp2-loader/src/media.rs
++++ b/fw/wp2-loader/src/media.rs
+@@ -59,7 +59,7 @@ pub fn send(cmd: u8) {
+ }
+ 
+ // app thread (lv_submit): 0, or -19 without a phone link or phone media
+-pub fn key(cmd: u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV; // phone media: M3
++pub fn key(cmd: u8) -> i32 {
+     RESULT.store(WAITING, Ordering::Relaxed);
+     CMD.store(cmd, Ordering::Release);
+     loop {
+@@ -72,7 +72,7 @@ pub fn key(cmd: u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV
+ }
+ 
+ // app thread (lv_submit), labels checked
+-pub fn bind(on: bool, title: u16, artist: u16) { #[cfg(feature = "wp3")] return;
++pub fn bind(on: bool, title: u16, artist: u16) {
+     LABELS.store(u32::from(title) << 16 | u32::from(artist), Ordering::Relaxed);
+     if on {
+         unsafe { (*addr_of_mut!(STATE)).last = None };
+@@ -91,7 +91,7 @@ fn set_text(h: u16, text: &[u8]) {
+ }
+ 
+ // UI tick
+-pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
++pub fn tick(running: bool, paused: bool) {
+     let cmd = CMD.swap(0, Ordering::Acquire);
+     if cmd != 0 {
+         let r = if available() {
+@@ -125,7 +125,7 @@ pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
+ }
+ 
+ // UI thread, app thread aborted
+-pub fn stop() { #[cfg(feature = "wp3")] return;
++pub fn stop() {
+     BOUND.store(false, Ordering::Release);
+     CMD.store(0, Ordering::Relaxed);
+     unsafe { (*addr_of_mut!(STATE)).info = [0; 0x82] };
 diff --git a/fw/wp2-loader/src/menu.rs b/fw/wp2-loader/src/menu.rs
 index bd1bfc7..28cb8f3 100644
 --- a/fw/wp2-loader/src/menu.rs

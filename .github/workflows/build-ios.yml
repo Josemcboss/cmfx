@@ -47,7 +47,7 @@ jobs:
         run: bash ios/WABridge/build.sh
       - name: XcodeGen
         run: brew install xcodegen xcbeautify
-      # the Watch 3 Pro App Loader, built from source (no binaries in the repo): upstream's port plus ios/wp3-loader.patch (font32M path, app files, vibration, speaker, mic; the stub phone channel is in it too)
+      # the Watch 3 Pro App Loader, built from source (no binaries in the repo): upstream's port plus ios/wp3-loader.patch (font32M path, app files, vibration, speaker, mic, GPS; the stub phone channel is in it too)
       - name: Watch 3 Pro App Loader
         run: |
           sdk="$RUNNER_TEMP/wp3-sdk"

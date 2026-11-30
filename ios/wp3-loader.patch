@@ -557,6 +557,55 @@ index 0000000..ecda62d
 +    let p = RING.swap(null_mut(), Ordering::AcqRel);
 +    unsafe { crate::plat::heap::free(crate::plat::heap::RES, p.cast()) };
 +}
+diff --git a/fw/wp2-loader/src/gps.rs b/fw/wp2-loader/src/gps.rs
+index bfd0a92..63ba0d9 100644
+--- a/fw/wp2-loader/src/gps.rs
++++ b/fw/wp2-loader/src/gps.rs
+@@ -18,7 +18,7 @@ static EMIT_AT: AtomicU32 = AtomicU32::new(0);
+ static mut HOLD: Hold = Hold::new();
+ 
+ // app thread (lv_submit)
+-pub fn request(on: bool) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV; // GPS: M3
++pub fn request(on: bool) -> i32 {
+     WANT.store(on, Ordering::Release);
+     0
+ }
+@@ -32,7 +32,7 @@ fn stock_on() -> bool {
+ }
+ 
+ // UI thread
+-pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
++pub fn tick(running: bool, paused: bool) {
+     let want = WANT.load(Ordering::Acquire) && running && !paused;
+     let s = unsafe { (*addr_of_mut!(HOLD)).tick(millis(), want, stock_on()) };
+     if s.start {
+@@ -69,7 +69,7 @@ fn read() -> [u8; FIX_LEN] {
+ }
+ 
+ // app thread (lv_submit, GPS_FIX record in the app block): overwrites the payload with the latest fix
+-pub fn fix(out: *mut u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV;
++pub fn fix(out: *mut u8) -> i32 {
+     if !ON.load(Ordering::Acquire) {
+         return E_PERM;
+     }
+@@ -79,7 +79,7 @@ pub fn fix(out: *mut u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_
+ }
+ 
+ // app thread (next_event): a GPS event every EMIT_MS while the app holds it, lit or dark
+-pub fn due() -> Option<Event> { #[cfg(feature = "wp3")] return None;
++pub fn due() -> Option<Event> {
+     let now = millis();
+     if !ON.load(Ordering::Acquire) || now.wrapping_sub(EMIT_AT.load(Ordering::Relaxed)) < gps::EMIT_MS {
+         return None;
+@@ -89,7 +89,7 @@ pub fn due() -> Option<Event> { #[cfg(feature = "wp3")] return None;
+ }
+ 
+ // UI thread, app thread aborted
+-pub fn stop() { #[cfg(feature = "wp3")] return;
++pub fn stop() {
+     WANT.store(false, Ordering::Release);
+     tick(false, false);
+ }
 diff --git a/fw/wp2-loader/src/lv.rs b/fw/wp2-loader/src/lv.rs
 index 75a4a26..8259863 100644
 --- a/fw/wp2-loader/src/lv.rs
@@ -1033,10 +1082,25 @@ index 0000000..a087d25
 +    }
 +}
 diff --git a/fw/wp2-loader/src/plat.rs b/fw/wp2-loader/src/plat.rs
-index b051525..f8da576 100644
+index b051525..7a4caf8 100644
 --- a/fw/wp2-loader/src/plat.rs
 +++ b/fw/wp2-loader/src/plat.rs
-@@ -184,6 +184,31 @@ mod wp3 {
+@@ -77,8 +77,12 @@ mod wp3 {
+         pub const FS_READDIR: u32 = M.fs_readdir;
+         pub const FS_STAT: u32 = M.fs_stat;
+         pub const FS_STATVFS: u32 = M.fs_statvfs;
+-        pub const GPS_INFO: u32 = opt(M.gps_info); // not on this model: 0, callers check
+-        pub const GPS_STATE: u32 = opt(M.gps_state); // not on this model: 0, callers check
++        // The SYN477xx block (0x38020C68, 0xA8 B) holds the WP2 fields 0x30 further on: lat/lon f64 +0x68/+0x70, quality
++        // +0x7C, satellites +0x80, TTFF +0x84, matched on the emulator with a synthetic fix. Altitude (+0x78) is by the
++        // same shift only: the emulator gives 0 there. shortcut: not in model.rs, move before proposing upstream.
++        pub const GPS_INFO: u32 = 0x3802_0C68 + 0x30;
++        // gps.rs reads +1: the byte the stock's gps_service sets while a mode is open and clears on disable (0x38084D48)
++        pub const GPS_STATE: u32 = 0x3808_4D47;
+         pub const HR_BPM: u32 = opt(M.hr_bpm);
+         pub const HR_OWNER: u32 = opt(M.hr_owner);
+         pub const HR_WEAR: u32 = opt(M.hr_wear);
+@@ -184,6 +188,31 @@ mod wp3 {
          pub const UX2SYS_SET: u32 = M.ux2sys_set;
          pub const UX2SYS_SET_LEN: u32 = M.ux2sys_set_len;
          pub const VIEW_LAYOUT: u32 = M.view_layout;
@@ -1068,7 +1132,7 @@ index b051525..f8da576 100644
          pub const WAKE_LOCK: u32 = M.wake_lock;
          pub const WAKE_UNLOCK: u32 = M.wake_unlock;
      }
-@@ -276,7 +301,7 @@ mod wp3 {
+@@ -276,7 +305,7 @@ mod wp3 {
      pub mod fs {
          use super::M;
          use wp2_core::port;

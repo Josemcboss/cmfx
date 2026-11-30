@@ -113,8 +113,8 @@ actor KLock {
     func stop() {
         task?.cancel()
         task = nil
+        // the link stays: start() reuses its central, since a second one with the restore id is refused by iOS
         link?.disconnect()
-        link = nil
     }
 
     /// What WatchModel.check read: the apps by slot, and a loader on a watch that had none.

@@ -663,7 +663,7 @@ index bd1bfc7..28cb8f3 100644
      for i in 1..n {
 diff --git a/fw/wp2-loader/src/mic.rs b/fw/wp2-loader/src/mic.rs
 new file mode 100644
-index 0000000..03baa1f
+index 0000000..eaf033d
 --- /dev/null
 +++ b/fw/wp2-loader/src/mic.rs
 @@ -0,0 +1,156 @@
@@ -683,7 +683,7 @@ index 0000000..03baa1f
 +const E_ARG: i32 = -22;
 +const E_NOMEM: i32 = -12;
 +// a free wake-lock id next to the menu view's 0x147 (below the 0x150 bound)
-+const WAKE_ID: u32 = 0x14A; // 0x149 is taken by the stock (model.rs)
++const WAKE_ID: u32 = 0x14B; // 0x149 is the stock's (model.rs); 0x14A is left to Set Light (upstream PR 28)
 +/// The stock's ring and ours (256 ms of mono, 128 ms of stereo).
 +const STREAM_SIZE: u32 = 4096;
 +const PCM_SIZE: u32 = 8192;

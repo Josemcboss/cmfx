@@ -28,10 +28,10 @@ index 352a172..bcd0be0 100644
  pub fn data_path(slot: u8, new: bool) -> [u8; 24] {
      file_path(slot, if new { b"new" } else { b"dat" })
 diff --git a/fw/wp2-core/src/lvcmd.rs b/fw/wp2-core/src/lvcmd.rs
-index 374fdd1..7839e70 100644
+index 374fdd1..f2a8cdf 100644
 --- a/fw/wp2-core/src/lvcmd.rs
 +++ b/fw/wp2-core/src/lvcmd.rs
-@@ -645,6 +645,42 @@ pub const MEDIA_PAUSE: u8 = 2;
+@@ -645,6 +645,86 @@ pub const MEDIA_PAUSE: u8 = 2;
  pub const MEDIA_PREV: u8 = 3;
  pub const MEDIA_NEXT: u8 = 4;
  
@@ -71,10 +71,54 @@ index 374fdd1..7839e70 100644
 +    }
 +}
 +
++/// AUDIO record (op 0x18, handle 0), alone in a batch: the speaker (docs/abi-1.4.md, "Audio"). `[0x18, n, 0, 0,
++/// cmd, …]`: 1 OPEN `[rate_khz]` (8, 16, 24, 32 or 48; 16-bit mono PCM), 2 WRITE `[ptr u32, len u32]` (LE, a
++/// buffer in the app block; even len) → bytes taken, 3 CLOSE, 4 VOLUME `[percent]` (0..=100), 5 STATE → bytes
++/// still queued, or a negative error. On an older loader op 0x18 is `Malformed` (-22).
++#[derive(Debug, PartialEq)]
++pub enum AudioCmd {
++    Open { rate_khz: u8 },
++    Write { ptr: u32, len: u32 },
++    Close,
++    Volume { percent: u8 },
++    State,
++    /// The mic: 16 kHz mono 16-bit PCM while open (mic.rs).
++    MicOpen,
++    MicRead { ptr: u32, len: u32 },
++    MicClose,
++}
++
++pub const AUDIO_RATES_KHZ: [u8; 5] = [8, 16, 24, 32, 48];
++
++pub fn audio(buf: &[u8]) -> Option<AudioCmd> {
++    let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
++    match *buf {
++        [0x18, 2, 0, 0, 1, rate_khz] if AUDIO_RATES_KHZ.contains(&rate_khz) => Some(AudioCmd::Open { rate_khz }),
++        [0x18, 9, 0, 0, 2, ref rest @ ..] if rest.len() == 8 && u(&rest[4..]) % 2 == 0 => {
++            Some(AudioCmd::Write { ptr: u(&rest[..4]), len: u(&rest[4..]) })
++        }
++        [0x18, 1, 0, 0, 3] => Some(AudioCmd::Close),
++        [0x18, 2, 0, 0, 4, percent @ 0..=100] => Some(AudioCmd::Volume { percent }),
++        [0x18, 1, 0, 0, 5] => Some(AudioCmd::State),
++        [0x18, 1, 0, 0, 6] => Some(AudioCmd::MicOpen),
++        [0x18, 9, 0, 0, 7, ref rest @ ..] if rest.len() == 8 => Some(AudioCmd::MicRead { ptr: u(&rest[..4]), len: u(&rest[4..]) }),
++        [0x18, 1, 0, 0, 8] => Some(AudioCmd::MicClose),
++        _ => None,
++    }
++}
++
++/// The stock volume level for `percent` of `max` (0 only for 0 %).
++pub fn audio_level(percent: u8, max: u8) -> u8 {
++    if percent == 0 || max == 0 {
++        return 0;
++    }
++    ((u32::from(percent.min(100)) * u32::from(max)).div_ceil(100)) as u8
++}
++
  /// MEDIA_KEY record (op 0x16, handle 0, payload `[cmd]`, cmd 1 play, 2 pause, 3 previous, 4 next, 5 volume up,
  /// 6 volume down), alone in a batch (docs/abi-1.4.md, "Music"). On an older loader op 0x16 is `Malformed` (-22);
  /// the loaders of 2026-11-16 to 2026-11-19 answer `-22` to 5 and 6.
-@@ -737,6 +773,32 @@ pub fn media_info(buf: &[u8; 0x82]) -> (&[u8], &[u8]) {
+@@ -737,6 +817,69 @@ pub fn media_info(buf: &[u8; 0x82]) -> (&[u8], &[u8]) {
      (field(&buf[..0x40]), field(&buf[0x41..0x81]))
  }
  
@@ -104,6 +148,43 @@ index 374fdd1..7839e70 100644
 +    }
 +}
 +
++#[cfg(test)]
++mod audio_tests {
++    use super::*;
++
++    #[test]
++    fn audio_records() {
++        assert_eq!(audio(&[0x18, 2, 0, 0, 1, 16]), Some(AudioCmd::Open { rate_khz: 16 }));
++        assert_eq!(audio(&[0x18, 2, 0, 0, 1, 11]), None, "11 kHz is not a DAC rate here");
++        let mut w = std::vec![0x18, 9, 0, 0, 2];
++        w.extend(0x3800_1000u32.to_le_bytes());
++        w.extend(640u32.to_le_bytes());
++        assert_eq!(audio(&w), Some(AudioCmd::Write { ptr: 0x3800_1000, len: 640 }));
++        w[9] = 1; // odd: half a sample
++        assert_eq!(audio(&w), None);
++        assert_eq!(audio(&[0x18, 1, 0, 0, 3]), Some(AudioCmd::Close));
++        assert_eq!(audio(&[0x18, 2, 0, 0, 4, 100]), Some(AudioCmd::Volume { percent: 100 }));
++        assert_eq!(audio(&[0x18, 2, 0, 0, 4, 101]), None);
++        assert_eq!(audio(&[0x18, 1, 0, 0, 5]), Some(AudioCmd::State));
++        assert_eq!(audio(&[0x18, 1, 0, 0, 6]), Some(AudioCmd::MicOpen));
++        assert_eq!(audio(&[0x18, 1, 0, 0, 8]), Some(AudioCmd::MicClose));
++        w[4] = 7;
++        assert_eq!(audio(&w), Some(AudioCmd::MicRead { ptr: 0x3800_1000, len: 0x201 }));
++        assert_eq!(audio(&[0x18, 1, 1, 0, 3]), None, "handle 0 only");
++        assert_eq!(audio(&[0x18, 1, 0, 0, 3, 0x02, 0, 1, 0]), None, "alone in its batch");
++        assert_eq!(validate(&[0x18, 1, 0, 0, 3], &Table::new(), 0), Err(Error::Malformed), "op 0x18 is not an LVGL record");
++    }
++
++    #[test]
++    fn audio_levels() {
++        assert_eq!(audio_level(0, 16), 0);
++        assert_eq!(audio_level(1, 16), 1, "never muted above 0 %");
++        assert_eq!(audio_level(50, 16), 8);
++        assert_eq!(audio_level(100, 16), 16);
++        assert_eq!(audio_level(100, 0), 0);
++    }
++}
++
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -119,8 +200,97 @@ index 19baa6e..64804da 100644
      const ENOTSUP: i32 = -134;
  
      fn terminated(path: &[u8]) -> bool {
+diff --git a/fw/wp2-core/src/pwm.rs b/fw/wp2-core/src/pwm.rs
+index 10335db..b7e38b3 100644
+--- a/fw/wp2-core/src/pwm.rs
++++ b/fw/wp2-core/src/pwm.rs
+@@ -1,4 +1,4 @@
+-use core::sync::atomic::{AtomicU32, Ordering};
++use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+ 
+ pub const STOCK_CLOCK: u32 = 0x303;
+ const HOSC: u32 = 32_000_000;
+@@ -56,10 +56,78 @@ pub fn pulse(period: u16, duty_permille: u16) -> u16 {
+     (u32::from(period) * u32::from(duty_permille.min(1000)) / 1000) as u16
+ }
+ 
++/// Watch 3 Pro: the motor sits behind a haptic chip with fixed effects, not PWM. The app thread only records what it
++/// wants; the UI tick asks `step` and makes the stock call, so an aborted app thread never dies inside the driver.
++pub struct Haptic {
++    want: AtomicU8,
++    // an "on" not yet seen by the tick: a pulse shorter than a tick still buzzes
++    kick: AtomicU8,
++    applied: AtomicU8,
++}
++
++/// The stock strength table's two non-zero levels.
++pub const HAPTIC_STRONG: u8 = 0x7F;
++pub const HAPTIC_SOFT: u8 = 0x50;
++
++pub fn haptic_strength(duty_permille: u16) -> u8 {
++    match duty_permille {
++        0 => 0,
++        1..500 => HAPTIC_SOFT,
++        _ => HAPTIC_STRONG,
++    }
++}
++
++impl Haptic {
++    pub const fn new() -> Self {
++        Haptic { want: AtomicU8::new(0), kick: AtomicU8::new(0), applied: AtomicU8::new(0) }
++    }
++
++    pub fn set(&self, strength: u8) {
++        if strength > 0 {
++            self.kick.store(strength, Ordering::Release);
++        }
++        self.want.store(strength, Ordering::Release);
++    }
++
++    /// UI tick: the strength to hand the stock now (0 stops), None when the motor already does it.
++    pub fn step(&self) -> Option<u8> {
++        let next = match self.kick.swap(0, Ordering::AcqRel) {
++            0 => self.want.load(Ordering::Acquire),
++            k => k,
++        };
++        (self.applied.swap(next, Ordering::AcqRel) != next).then_some(next)
++    }
++
++    /// UI thread, a cut: drops what was asked; true if the stock motor has to be stopped.
++    pub fn cut(&self) -> bool {
++        self.want.store(0, Ordering::Release);
++        self.kick.store(0, Ordering::Release);
++        self.applied.swap(0, Ordering::AcqRel) != 0
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn haptic_steps() {
++        let h = Haptic::new();
++        assert_eq!((h.step(), h.cut()), (None, false), "never stops a buzz it did not start");
++        h.set(haptic_strength(1000));
++        assert_eq!((h.step(), h.step()), (Some(HAPTIC_STRONG), None));
++        h.set(0);
++        assert_eq!((h.step(), h.step()), (Some(0), None));
++        // on and off between two ticks: it still buzzes, one tick
++        h.set(haptic_strength(250));
++        h.set(0);
++        assert_eq!((h.step(), h.step()), (Some(HAPTIC_SOFT), Some(0)));
++        h.set(HAPTIC_SOFT);
++        h.step();
++        assert_eq!((h.cut(), h.step()), (true, None));
++        assert_eq!([0, 1, 499, 500].map(haptic_strength), [0, HAPTIC_SOFT, HAPTIC_SOFT, HAPTIC_STRONG]);
++    }
++
+     #[test]
+     fn pwm_table() {
+         assert_eq!(pwm_params(31), Some((0x303, 252)));
 diff --git a/fw/wp2-loader/src/app.rs b/fw/wp2-loader/src/app.rs
-index ef87cf4..fba1a48 100644
+index ef87cf4..d832399 100644
 --- a/fw/wp2-loader/src/app.rs
 +++ b/fw/wp2-loader/src/app.rs
 @@ -83,6 +83,8 @@ pub fn launch(slot: u8) -> Result<(), i32> {
@@ -132,8 +302,263 @@ index ef87cf4..fba1a48 100644
      svc::start(slot, h.abi_minor);
      ui::canvas().fill_rect(0, 0, 466, 466, 0);
      ui::PENDING.store(gfx::EMPTY, Ordering::Relaxed);
+@@ -116,6 +118,11 @@ pub fn stop_app() {
+     hr::stop();
+     gps::stop();
+     media::stop();
++    #[cfg(feature = "wp3")]
++    {
++        crate::audio::stop();
++        crate::mic::stop();
++    }
+     svc::stop();
+     // LVGL keeps no object, callback or font of the app once its block is gone
+     crate::storage::stop();
+diff --git a/fw/wp2-loader/src/audio.rs b/fw/wp2-loader/src/audio.rs
+new file mode 100644
+index 0000000..ecda62d
+--- /dev/null
++++ b/fw/wp2-loader/src/audio.rs
+@@ -0,0 +1,237 @@
++// The speaker for apps (docs/abi-1.4.md, "Audio"): 16-bit mono PCM through the stock audio_track, as the factory
++// speaker test plays it (wp2_core::stock, AUDIO_TRACK_*).
++//
++// Safety model. Every stock audio call runs on the UI thread (the UI tick): the app thread only copies samples into
++// RING, so a force stop or crash, which aborts the app thread wherever it is, can never leave a stock audio lock
++// held. The track exists only while an app wants it, runs in the foreground and is not paused: a call, an alarm or a
++// notification pauses the app and the track is destroyed before the stock needs the speaker; exit, crash and force
++// stop destroy it (`stop`). While the track lives the loader holds the wake lock: the UI tick, which feeds the
++// track, does not run while the panel is dark.
++//
++// RING comes from the RES heap at the app's first OPEN and goes back in `stop` (the app ended: its thread is gone and
++// the UI thread, the only reader, is the caller), so the loader's 64 KiB block doesn't carry 6 KiB for apps that
++// never play.
++use core::ptr::{addr_of_mut, null_mut};
++use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
++use crate::plat::stub_ram;
++use wp2_core::lvcmd::{audio_level, AudioCmd};
++use crate::plat::stock::*;
++
++const E_ARG: i32 = -22;
++const E_NOMEM: i32 = -12;
++const E_NOTCONN: i32 = -107;
++// a free wake-lock id next to the menu view's 0x147 (below the 0x150 bound)
++const WAKE_ID: u32 = 0x148;
++const VOLUME_UNSET: u8 = 0xFF;
++const MAX_LEVEL_DEFAULT: u8 = 16;
++
++/// 6 KiB: 190 ms at 16 kHz on top of the track's own 2 KiB; the UI tick runs every 10 ms.
++const RING_SIZE: usize = 6 * 1024;
++static RING: AtomicPtr<[u8; RING_SIZE]> = AtomicPtr::new(null_mut());
++// free-running byte counts: HEAD written by the app thread, TAIL by the UI thread
++static HEAD: AtomicU32 = AtomicU32::new(0);
++static TAIL: AtomicU32 = AtomicU32::new(0);
++
++// the app's wish: rate in kHz (0 = closed) and a generation bumped on every OPEN, so a failed create is tried
++// again only when the app asks again
++static WANT_KHZ: AtomicU8 = AtomicU8::new(0);
++static WANT_GEN: AtomicU32 = AtomicU32::new(0);
++static VOLUME: AtomicU8 = AtomicU8::new(VOLUME_UNSET);
++static VOLUME_DIRTY: AtomicBool = AtomicBool::new(false);
++// 0, or the error of the last create (STATE answers it)
++static ERROR: AtomicI32 = AtomicI32::new(0);
++
++// UI thread only
++struct Track {
++    handle: u32,
++    stream: u32,
++    khz: u8,
++    want: u32,
++    tried: u32,
++}
++static mut TRACK: Track = Track { handle: 0, stream: 0, khz: 0, want: 0, tried: 0 };
++
++fn track() -> &'static mut Track {
++    unsafe { &mut *addr_of_mut!(TRACK) }
++}
++
++/// The ring, once an OPEN got it from the heap.
++fn ring() -> Option<&'static mut [u8; RING_SIZE]> {
++    unsafe { RING.load(Ordering::Acquire).as_mut() }
++}
++
++// app thread (OPEN): the ring from the heap, unless the app has it already
++fn take_ring() -> bool {
++    if ring().is_some() {
++        return true;
++    }
++    let p = crate::plat::heap::alloc(crate::plat::heap::RES, RING_SIZE as u32, 4);
++    RING.store(p.cast(), Ordering::Release);
++    !p.is_null()
++}
++
++// app thread (lv_submit). `p`..`p + len` checked against the app block here.
++pub fn request(cmd: AudioCmd) -> i32 {
++    match cmd {
++        AudioCmd::Open { rate_khz } => {
++            // no room for the ring: as a track that could not be made (STATE and WRITE answer -12)
++            ERROR.store(if take_ring() { 0 } else { E_NOMEM }, Ordering::Relaxed);
++            WANT_KHZ.store(rate_khz, Ordering::Release);
++            WANT_GEN.fetch_add(1, Ordering::AcqRel);
++            0
++        }
++        AudioCmd::Close => {
++            WANT_KHZ.store(0, Ordering::Release);
++            0
++        }
++        AudioCmd::Volume { percent } => {
++            VOLUME.store(percent, Ordering::Relaxed);
++            VOLUME_DIRTY.store(true, Ordering::Release);
++            0
++        }
++        AudioCmd::State => {
++            let e = ERROR.load(Ordering::Relaxed);
++            if e != 0 { e } else { HEAD.load(Ordering::Acquire).wrapping_sub(TAIL.load(Ordering::Acquire)) as i32 }
++        }
++        AudioCmd::Write { ptr, len } => write(ptr, len),
++        AudioCmd::MicOpen | AudioCmd::MicRead { .. } | AudioCmd::MicClose => crate::mic::request(cmd),
++    }
++}
++
++fn write(ptr: u32, len: u32) -> i32 {
++    if WANT_KHZ.load(Ordering::Acquire) == 0 {
++        return E_NOTCONN;
++    }
++    let e = ERROR.load(Ordering::Relaxed);
++    if e != 0 {
++        return e;
++    }
++    let Some(r) = ring() else { return E_NOMEM };
++    let ram = stub_ram();
++    let (block, size) = (ram.app_block, ram.app_size);
++    // no ptr + len: it could wrap
++    if ptr < block || ptr - block > size || len > size - (ptr - block) {
++        return E_ARG;
++    }
++    let head = HEAD.load(Ordering::Relaxed);
++    let free = RING_SIZE as u32 - head.wrapping_sub(TAIL.load(Ordering::Acquire));
++    let n = len.min(free) & !1;
++    let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, n as usize) };
++    let at = head as usize % RING_SIZE;
++    let first = (n as usize).min(RING_SIZE - at);
++    r[at..at + first].copy_from_slice(&src[..first]);
++    r[..n as usize - first].copy_from_slice(&src[first..]);
++    HEAD.store(head.wrapping_add(n), Ordering::Release);
++    n as i32
++}
++
++fn max_level() -> u8 {
++    let cfg = unsafe { (AUDIO_CFG as *const u32).read_volatile() };
++    if cfg == 0 { MAX_LEVEL_DEFAULT } else { unsafe { ((cfg + 2) as *const u8).read_volatile() } }
++}
++
++fn open(t: &mut Track, khz: u8, want: u32) {
++    t.tried = want;
++    // (stream_type, rate_khz, format 16-bit, mode mono, no outer stream, no event callback, no user data)
++    let h = stock!(AUDIO_TRACK_CREATE, fn(u32, u32, u32, u32, u32, u32, u32) -> u32)(AUDIO_STREAM_TYPE, khz.into(), 1, 1, 0, 0, 0);
++    if h == 0 {
++        ERROR.store(E_NOMEM, Ordering::Relaxed);
++        return;
++    }
++    let stream = stock!(AUDIO_TRACK_GET_STREAM, fn(u32) -> u32)(h);
++    if stream == 0 {
++        stock!(AUDIO_TRACK_DESTROY, fn(u32) -> i32)(h);
++        ERROR.store(E_NOMEM, Ordering::Relaxed);
++        return;
++    }
++    stock!(AUDIO_TRACK_START, fn(u32) -> i32)(h);
++    stock!(WAKE_LOCK, fn(u32))(WAKE_ID);
++    (t.handle, t.stream, t.khz, t.want) = (h, stream, khz, want);
++    VOLUME_DIRTY.store(VOLUME.load(Ordering::Relaxed) != VOLUME_UNSET, Ordering::Release);
++}
++
++fn close(t: &mut Track) {
++    if t.handle != 0 {
++        stock!(AUDIO_TRACK_STOP, fn(u32) -> i32)(t.handle);
++        stock!(AUDIO_TRACK_DESTROY, fn(u32) -> i32)(t.handle);
++        stock!(WAKE_UNLOCK, fn(u32))(WAKE_ID);
++        (t.handle, t.stream, t.khz) = (0, 0, 0);
++    }
++}
++
++// what is queued is dropped: after a pause or a close it would play late
++fn drop_queued() {
++    TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
++}
++
++// UI tick
++pub fn tick(running: bool, paused: bool) {
++    let t = track();
++    let khz = WANT_KHZ.load(Ordering::Acquire);
++    let want = WANT_GEN.load(Ordering::Acquire);
++    if !running || paused || khz == 0 {
++        close(t);
++        drop_queued();
++        return;
++    }
++    if t.handle != 0 && t.khz != khz {
++        close(t); // a new rate: a new track
++    }
++    if t.handle == 0 {
++        if ERROR.load(Ordering::Relaxed) == E_NOMEM && ring().is_none() {
++            return; // no ring: no track either
++        }
++        if t.tried == want && ERROR.load(Ordering::Relaxed) != 0 {
++            return; // failed for this OPEN: not again every tick
++        }
++        open(t, khz, want);
++        if t.handle == 0 {
++            return;
++        }
++    }
++    if VOLUME_DIRTY.swap(false, Ordering::AcqRel) {
++        let level = audio_level(VOLUME.load(Ordering::Relaxed), max_level());
++        stock!(AUDIO_TRACK_SET_VOLUME, fn(u32, u32) -> i32)(t.handle, level.into());
++    }
++    feed(t);
++}
++
++fn feed(t: &Track) {
++    let space = stock!(STREAM_GET_SPACE, fn(u32) -> i32)(t.stream);
++    if space <= 0 {
++        return;
++    }
++    let tail = TAIL.load(Ordering::Relaxed);
++    let queued = HEAD.load(Ordering::Acquire).wrapping_sub(tail);
++    let mut n = (queued.min(space as u32) & !1) as usize;
++    let mut at = tail as usize % RING_SIZE;
++    let Some(r) = ring() else { return };
++    while n > 0 {
++        let chunk = n.min(RING_SIZE - at);
++        let wrote = stock!(AUDIO_TRACK_WRITE, fn(u32, *const u8, u32) -> i32)(t.handle, r[at..].as_ptr(), chunk as u32);
++        if wrote <= 0 {
++            break;
++        }
++        TAIL.fetch_add(wrote as u32, Ordering::AcqRel);
++        if wrote as usize != chunk {
++            break;
++        }
++        n -= chunk;
++        at = (at + chunk) % RING_SIZE;
++    }
++}
++
++// UI thread, app thread aborted
++pub fn stop() {
++    WANT_KHZ.store(0, Ordering::Release);
++    VOLUME.store(VOLUME_UNSET, Ordering::Relaxed);
++    VOLUME_DIRTY.store(false, Ordering::Relaxed);
++    ERROR.store(0, Ordering::Relaxed);
++    close(track());
++    track().tried = 0;
++    HEAD.store(0, Ordering::Release);
++    TAIL.store(0, Ordering::Release);
++    // the app is gone: its ring back to the heap
++    let p = RING.swap(null_mut(), Ordering::AcqRel);
++    unsafe { crate::plat::heap::free(crate::plat::heap::RES, p.cast()) };
++}
 diff --git a/fw/wp2-loader/src/lv.rs b/fw/wp2-loader/src/lv.rs
-index 75a4a26..4a737f3 100644
+index 75a4a26..8259863 100644
 --- a/fw/wp2-loader/src/lv.rs
 +++ b/fw/wp2-loader/src/lv.rs
 @@ -164,6 +164,10 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
@@ -147,7 +572,19 @@ index 75a4a26..4a737f3 100644
      if let Some(rec) = lvcmd::widget(unsafe { core::slice::from_raw_parts(buf, len) }) {
          // a v2 record the running stub cannot draw (or a malformed one): -22, so the app falls back to v1
          if !wp2_core::widget::accepts(rec, crate::plat::stub_ram().version()) {
-@@ -548,6 +552,9 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
+@@ -171,6 +175,11 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
+         }
+         return crate::svc::save_widget(rec);
+     }
++    // AUDIO needs no LVGL either; its stock calls run on the UI tick (audio.rs)
++    #[cfg(feature = "wp3")]
++    if let Some(cmd) = lvcmd::audio(unsafe { core::slice::from_raw_parts(buf, len) }) {
++        return crate::audio::request(cmd);
++    }
+     if let Some(cmd) = lvcmd::media_key(unsafe { core::slice::from_raw_parts(buf, len) }) {
+         return crate::media::key(cmd);
+     }
+@@ -548,6 +557,9 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
      }
      let mut path = *b"/NAND:A/fontXXX.font\0";
      path[12..15].copy_from_slice(FONT_NAMES[font]);
@@ -158,10 +595,22 @@ index 75a4a26..4a737f3 100644
          s.fonts[slot] = unsafe { (LV_FONT_DEFAULT as *const [u32; 8]).read() };
          return Err(E_FONT);
 diff --git a/fw/wp2-loader/src/main.rs b/fw/wp2-loader/src/main.rs
-index 9835914..e8f390b 100644
+index 9835914..bd4bedc 100644
 --- a/fw/wp2-loader/src/main.rs
 +++ b/fw/wp2-loader/src/main.rs
-@@ -21,6 +21,8 @@ mod media;
+@@ -9,6 +9,11 @@ macro_rules! stock {
+ 
+ #[cfg(target_os = "none")]
+ mod app;
++// speaker and mic: Watch 3 Pro only here (the WP2 loader has no room left for them)
++#[cfg(all(target_os = "none", feature = "wp3"))]
++mod audio;
++#[cfg(all(target_os = "none", feature = "wp3"))]
++mod mic;
+ #[cfg(target_os = "none")]
+ mod gps;
+ #[cfg(target_os = "none")]
+@@ -21,6 +26,8 @@ mod media;
  mod music;
  mod menu;
  #[cfg(target_os = "none")]
@@ -170,6 +619,18 @@ index 9835914..e8f390b 100644
  mod motor; #[cfg(target_os = "none")] mod plat;
  #[cfg(target_os = "none")]
  mod storage;
+@@ -349,6 +356,11 @@ mod view {
+         crate::hr::tick(app::running(), app::paused());
+         crate::gps::tick(app::running(), app::paused());
+         crate::media::tick(app::running(), app::paused());
++        #[cfg(feature = "wp3")]
++        {
++            crate::audio::tick(app::running(), app::paused());
++            crate::mic::tick(app::running(), app::paused());
++        }
+         crate::music::tick();
+         hold_face(app::running() && m.page.is_none());
+         if app::running() {
 diff --git a/fw/wp2-loader/src/menu.rs b/fw/wp2-loader/src/menu.rs
 index bd1bfc7..28cb8f3 100644
 --- a/fw/wp2-loader/src/menu.rs
@@ -200,6 +661,269 @@ index bd1bfc7..28cb8f3 100644
      let order = order();
      // ponytail: insertion sort, core's sort costs ~7 KiB of the 64 KiB loader region
      for i in 1..n {
+diff --git a/fw/wp2-loader/src/mic.rs b/fw/wp2-loader/src/mic.rs
+new file mode 100644
+index 0000000..03baa1f
+--- /dev/null
++++ b/fw/wp2-loader/src/mic.rs
+@@ -0,0 +1,156 @@
++// The mic for apps (docs/abi-1.4.md, "Mic"): 16 kHz 16-bit PCM from the stock audio_record, as the factory mic
++// test records (wp2_core::stock, REC_*). Passed on as the recorder makes it: the emulator gives 32000 B/s (mono);
++// the factory test splits it as two channels, so an app tells them apart by the rate.
++//
++// Same safety model as audio.rs: every stock call runs on the UI tick; the app thread only copies out of PCM. The
++// recorder lives while the app wants it, runs in the foreground and is not paused, and holds the wake lock. One
++// buffer from the media heap holds the stock's ring stream and PCM; it is freed only once the app thread is gone
++// (`stop`), so a read can never meet a freed buffer.
++use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
++use crate::plat::stub_ram;
++use wp2_core::lvcmd::AudioCmd;
++use crate::plat::stock::*;
++
++const E_ARG: i32 = -22;
++const E_NOMEM: i32 = -12;
++// a free wake-lock id next to the menu view's 0x147 (below the 0x150 bound)
++const WAKE_ID: u32 = 0x14A; // 0x149 is taken by the stock (model.rs)
++/// The stock's ring and ours (256 ms of mono, 128 ms of stereo).
++const STREAM_SIZE: u32 = 4096;
++const PCM_SIZE: u32 = 8192;
++
++static WANT: AtomicBool = AtomicBool::new(false);
++static ERROR: AtomicI32 = AtomicI32::new(0);
++/// the buffer (0 none): [stream ring | PCM]
++static MEM: AtomicU32 = AtomicU32::new(0);
++// free-running byte counts of PCM: HEAD written by the UI thread, TAIL by the app thread
++static HEAD: AtomicU32 = AtomicU32::new(0);
++static TAIL: AtomicU32 = AtomicU32::new(0);
++// UI thread only: the recorder and its stream
++static REC: AtomicU32 = AtomicU32::new(0);
++static STREAM: AtomicU32 = AtomicU32::new(0);
++
++// app thread
++pub fn request(cmd: AudioCmd) -> i32 {
++    match cmd {
++        AudioCmd::MicOpen => {
++            ERROR.store(0, Ordering::Relaxed);
++            WANT.store(true, Ordering::Release);
++            0
++        }
++        AudioCmd::MicClose => {
++            WANT.store(false, Ordering::Release);
++            0
++        }
++        AudioCmd::MicRead { ptr, len } => read(ptr, len),
++        _ => E_ARG,
++    }
++}
++
++/// Bytes copied to `ptr` (whole samples), or the error of the last open.
++fn read(ptr: u32, len: u32) -> i32 {
++    let e = ERROR.load(Ordering::Relaxed);
++    let mem = MEM.load(Ordering::Acquire);
++    if e != 0 || mem == 0 {
++        return e;
++    }
++    let ram = stub_ram();
++    let (block, size) = (ram.app_block, ram.app_size);
++    if ptr < block || ptr - block > size || len > size - (ptr - block) {
++        return E_ARG;
++    }
++    let tail = TAIL.load(Ordering::Relaxed);
++    let n = HEAD.load(Ordering::Acquire).wrapping_sub(tail).min(len) & !1;
++    let pcm = (mem + STREAM_SIZE) as *const u8;
++    for i in 0..n {
++        unsafe { *((ptr + i) as *mut u8) = *pcm.add(((tail + i) % PCM_SIZE) as usize) };
++    }
++    TAIL.store(tail.wrapping_add(n), Ordering::Release);
++    n as i32
++}
++
++fn close() {
++    let h = REC.swap(0, Ordering::Relaxed);
++    if h != 0 {
++        stock!(REC_STOP, fn(u32) -> i32)(h);
++        stock!(REC_DESTROY, fn(u32) -> i32)(h);
++        stock!(STREAM_FREE, fn(u32))(STREAM.swap(0, Ordering::Relaxed));
++        stock!(WAKE_UNLOCK, fn(u32))(WAKE_ID);
++    }
++}
++
++fn open() {
++    let mut mem = MEM.load(Ordering::Relaxed);
++    if mem == 0 {
++        mem = stock!(PS_ALLOC, fn(u32) -> u32)(STREAM_SIZE + PCM_SIZE);
++        if mem == 0 {
++            ERROR.store(E_NOMEM, Ordering::Relaxed);
++            return;
++        }
++        MEM.store(mem, Ordering::Release);
++    }
++    let stream = stock!(RING_STREAM, fn(u32, u32) -> u32)(mem, STREAM_SIZE);
++    let h = if stream == 0 { 0 } else { stock!(REC_CREATE, fn(u32, u32, u32, u32, u32, u32) -> u32)(5, 16, 16, 1, 1, stream) };
++    if h == 0 {
++        if stream != 0 {
++            stock!(STREAM_FREE, fn(u32))(stream);
++        }
++        ERROR.store(E_NOMEM, Ordering::Relaxed);
++        return;
++    }
++    STREAM.store(stream, Ordering::Relaxed);
++    REC.store(h, Ordering::Relaxed);
++    // a new recording: nothing old
++    TAIL.store(HEAD.load(Ordering::Relaxed), Ordering::Release);
++    stock!(REC_START, fn(u32) -> i32)(h);
++    stock!(WAKE_LOCK, fn(u32))(WAKE_ID);
++}
++
++// UI tick
++pub fn tick(running: bool, paused: bool) {
++    let want = WANT.load(Ordering::Acquire);
++    if !running || paused || !want {
++        close();
++        return;
++    }
++    let h = REC.load(Ordering::Relaxed);
++    if h == 0 {
++        if ERROR.load(Ordering::Relaxed) == 0 {
++            open();
++        }
++        return;
++    }
++    // what the recorder made, as it is (16-bit samples; the app finds mono or stereo by the rate); when the app
++    // has not taken PCM, the newest is dropped
++    let mem = MEM.load(Ordering::Relaxed);
++    let pcm = (mem + STREAM_SIZE) as *mut u8;
++    loop {
++        let mut head = HEAD.load(Ordering::Relaxed);
++        let room = PCM_SIZE - head.wrapping_sub(TAIL.load(Ordering::Acquire));
++        let at = head % PCM_SIZE;
++        let want = room.min(PCM_SIZE - at) & !3;
++        let have = stock!(STREAM_LENGTH, fn(u32) -> i32)(stock!(REC_STREAM, fn(u32) -> u32)(h));
++        if have < 4 || want == 0 {
++            break;
++        }
++        let got = stock!(REC_READ, fn(u32, *mut u8, u32) -> i32)(h, unsafe { pcm.add(at as usize) }, (have as u32).min(want) & !3);
++        if got <= 0 {
++            break;
++        }
++        head = head.wrapping_add(got as u32);
++        HEAD.store(head, Ordering::Release);
++    }
++}
++
++// UI thread, app thread aborted
++pub fn stop() {
++    WANT.store(false, Ordering::Release);
++    close();
++    ERROR.store(0, Ordering::Relaxed);
++    let mem = MEM.swap(0, Ordering::AcqRel);
++    if mem != 0 {
++        stock!(PS_FREE, fn(u32))(mem);
++    }
++    HEAD.store(0, Ordering::Release);
++    TAIL.store(0, Ordering::Release);
++}
+diff --git a/fw/wp2-loader/src/motor.rs b/fw/wp2-loader/src/motor.rs
+index 6627d9d..535191a 100644
+--- a/fw/wp2-loader/src/motor.rs
++++ b/fw/wp2-loader/src/motor.rs
+@@ -14,10 +14,12 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
+ // millis() | 1 of the off->on switch, 0 while off
+ static ON_SINCE: AtomicU32 = AtomicU32::new(0);
+ 
++#[cfg(not(feature = "wp3"))]
+ fn driver(i: usize) -> usize {
+     unsafe { *(*((PWM_DEVICE + 8) as *const *const usize)).add(i) }
+ }
+ 
++#[cfg(not(feature = "wp3"))]
+ fn set_clock(v: u32) {
+     unsafe { (CMU_PWMCLK as *mut u32).write_volatile(v) }
+ }
+@@ -29,7 +31,62 @@ pub fn reset() {
+ 
+ // App thread. No BASEPRI around the driver: pin_set_cycles logs through the Zephyr log subsystem before its own
+ // BASEPRI section, not proven non-blocking. A UI-thread cut that preempts the write is caught by the re-check.
+-pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV; // haptic chip: M3
++#[cfg(feature = "wp3")]
++static HAPTIC: wp2_core::pwm::Haptic = wp2_core::pwm::Haptic::new();
++// the stock effect that runs until stopped (1 s on, repeated)
++#[cfg(feature = "wp3")]
++const CONTINUOUS: u32 = 5;
++
++#[cfg(feature = "wp3")]
++fn vibrate(strength: u8) {
++    stock!(crate::plat::stock::VIBRATE, fn(u32, u32) -> i32)(strength.into(), CONTINUOUS);
++}
++
++// App thread: records the request, the UI tick drives the chip. The frequency is checked as on the Watch Pro 2 and
++// ignored: the haptic chip picks its own.
++#[cfg(feature = "wp3")]
++pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 {
++    match decide(duty_permille, freq_hz, PAUSED.load(Ordering::Acquire), LOCKED.load(Ordering::Acquire)) {
++        Err(e) => return e,
++        Ok(None) => {
++            ON_SINCE.store(0, Ordering::Release);
++            LOCKED.store(false, Ordering::Release);
++        }
++        Ok(Some(_)) => mark_on(&ON_SINCE, millis()),
++    }
++    HAPTIC.set(wp2_core::pwm::haptic_strength(duty_permille));
++    0
++}
++
++// UI thread
++#[cfg(feature = "wp3")]
++pub fn off() {
++    ON_SINCE.store(0, Ordering::Release);
++    if HAPTIC.cut() {
++        vibrate(0);
++    }
++}
++
++// UI tick (20 ms): the same cap and pause cut as below, then the app's latest request
++#[cfg(feature = "wp3")]
++pub fn watchdog() {
++    let since = ON_SINCE.load(Ordering::Acquire);
++    if since != 0 {
++        if over_cap(millis(), since) {
++            LOCKED.store(true, Ordering::Release);
++            return off();
++        }
++        if PAUSED.load(Ordering::Acquire) {
++            return off();
++        }
++    }
++    if let Some(strength) = HAPTIC.step() {
++        vibrate(strength);
++    }
++}
++
++#[cfg(not(feature = "wp3"))]
++pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 {
+     let (clk, period) = match decide(duty_permille, freq_hz, PAUSED.load(Ordering::Acquire), LOCKED.load(Ordering::Acquire)) {
+         Err(e) => return e,
+         Ok(None) => {
+@@ -52,7 +109,8 @@ pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature
+     rc.min(0)
+ }
+ 
+-pub fn off() { #[cfg(feature = "wp3")] return;
++#[cfg(not(feature = "wp3"))]
++pub fn off() {
+     stock!(driver(PIN_OFF), fn(u32, u32) -> i32)(PWM_DEVICE, CH);
+     set_clock(STOCK_CLOCK);
+     ON_SINCE.store(0, Ordering::Release);
+@@ -60,7 +118,8 @@ pub fn off() { #[cfg(feature = "wp3")] return;
+ 
+ // UI tick (20 ms): continuous run is capped at CAP_MS, then the motor stays locked; also catches a motor()
+ // that raced the pause
+-pub fn watchdog() { #[cfg(feature = "wp3")] return;
++#[cfg(not(feature = "wp3"))]
++pub fn watchdog() {
+     let since = ON_SINCE.load(Ordering::Acquire);
+     if since == 0 {
+         return;
 diff --git a/fw/wp2-loader/src/owner.rs b/fw/wp2-loader/src/owner.rs
 new file mode 100644
 index 0000000..a087d25
@@ -309,10 +1033,42 @@ index 0000000..a087d25
 +    }
 +}
 diff --git a/fw/wp2-loader/src/plat.rs b/fw/wp2-loader/src/plat.rs
-index b051525..811babc 100644
+index b051525..f8da576 100644
 --- a/fw/wp2-loader/src/plat.rs
 +++ b/fw/wp2-loader/src/plat.rs
-@@ -276,7 +276,7 @@ mod wp3 {
+@@ -184,6 +184,31 @@ mod wp3 {
+         pub const UX2SYS_SET: u32 = M.ux2sys_set;
+         pub const UX2SYS_SET_LEN: u32 = M.ux2sys_set_len;
+         pub const VIEW_LAYOUT: u32 = M.view_layout;
++        // speaker and mic (InukaAsith's WP2 names, docs there): matched on 1.0.1.77 by shape and call sites, the
++        // disassembly of each compared with the WP2 function.
++        // shortcut: not in model.rs, move them there (with the static checks) before proposing this upstream.
++        pub const AUDIO_TRACK_CREATE: u32 = 0x1015_B7B5;
++        pub const AUDIO_TRACK_DESTROY: u32 = 0x1015_BB35;
++        pub const AUDIO_TRACK_STOP: u32 = 0x1015_BBE5;
++        pub const AUDIO_TRACK_WRITE: u32 = 0x1015_BCB1;
++        pub const AUDIO_TRACK_START: u32 = 0x1015_BE19;
++        pub const AUDIO_TRACK_SET_VOLUME: u32 = 0x1015_BEC1;
++        pub const AUDIO_TRACK_GET_STREAM: u32 = 0x1015_BF71;
++        pub const STREAM_GET_SPACE: u32 = 0x101E_E19D;
++        pub const AUDIO_CFG: u32 = 0x3805_2B6C;
++        pub const AUDIO_STREAM_TYPE: u32 = 5;
++        pub const REC_CREATE: u32 = 0x1015_A84D;
++        pub const REC_DESTROY: u32 = 0x1015_AB6D;
++        pub const REC_START: u32 = 0x101E_EACB;
++        pub const REC_STOP: u32 = 0x101E_EAEB;
++        pub const REC_READ: u32 = 0x101E_EB49;
++        pub const REC_STREAM: u32 = 0x101E_EB53;
++        pub const STREAM_LENGTH: u32 = 0x101E_E151;
++        pub const RING_STREAM: u32 = 0x1015_3931;
++        pub const STREAM_FREE: u32 = 0x101E_DE77;
++        pub const PS_ALLOC: u32 = 0x1019_C665;
++        pub const PS_FREE: u32 = 0x1019_C6F1;
++        pub const VIBRATE: u32 = super::req(M.stock_vibrate);
+         pub const WAKE_LOCK: u32 = M.wake_lock;
+         pub const WAKE_UNLOCK: u32 = M.wake_unlock;
+     }
+@@ -276,7 +301,7 @@ mod wp3 {
      pub mod fs {
          use super::M;
          use wp2_core::port;

@@ -41,6 +41,7 @@ struct HubTab: View {
                             : "Sign in to Spotify and YouTube", SpotifyPlayerService.app)
                     row(RecorderPage(), "waveform.circle.fill", .red, "Recorder", "Recordings kept on this iPhone", RecorderService.app)
                     row(GeminiPage(), "sparkles", .blue, "Gemini", Secrets.geminiKey.isEmpty ? "Add API key" : "Ready", GeminiService.app)
+                    row(ClaudePage(), "asterisk", .orange, "Claude", Secrets.claudeKey.isEmpty ? "Add API key" : "Ready", ClaudeService.app)
                     row(MapsPage(), "map.fill", .orange, "Offline Maps", "A map the watch draws, with GPS", MapsService.app)
                     row(AtlasPage(), "map", TDColor.accent, "Maps",
                         hub.atlas.nav.active ? "Navigating" : "Search, routes and turns on the watch", AtlasService.app)
@@ -206,6 +207,44 @@ struct SpotifyPage: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Setup, once").font(.headline)
                 Text("1. developer.spotify.com › Dashboard › Create app.\n2. Redirect URI: cmfx://spotify, API: Web API.\n3. Paste its Client ID here and sign in.\n\nOn the watch: play, pause, skip, volume with the crown, like, your playlists, search and play, add to a playlist, and the Spotify Connect device to play on.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .glassCard()
+        }
+    }
+}
+
+struct ClaudePage: View {
+    @State private var key = Secrets.claudeKey
+    @State private var c = Hub.shared.claude
+    var body: some View {
+        PageScroll(title: "Claude") {
+            VStack(alignment: .leading, spacing: 14) {
+                CardHeader(symbol: "asterisk", color: .orange, title: "Claude on the watch", detail: "Model \(c.model)")
+                SecureField("Anthropic API key", text: $key)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .onChange(of: key) { Secrets.claudeKey = $1.trimmingCharacters(in: .whitespaces) }
+                Text("Create a key at platform.claude.com › API keys. Each question is billed to your account. It stays in this iPhone's keychain.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                BusyButton(title: "Check the key", busy: "Asking Claude…", primary: false) { await c.check() }
+                    .disabled(Secrets.claudeKey.isEmpty)
+                Status(text: c.status)
+            }
+            .glassCard()
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Model", selection: $c.model) {
+                    ForEach(ClaudeService.models, id: \.self) { m in
+                        Text(m == ClaudeService.defaultModel ? "\(m) (default)" : m).tag(m)
+                    }
+                }
+                .pickerStyle(.navigationLink)
+                Divider().overlay(TDColor.line)
+                Picker("Effort", selection: $c.effort) {
+                    ForEach(ClaudeService.Effort.allCases) { e in
+                        Text(e == ClaudeService.defaultEffort ? "\(e.title) (default)" : e.title).tag(e)
+                    }
+                }
+                Text("Opus answers best, Haiku costs least. More effort thinks longer and costs more.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .glassCard()

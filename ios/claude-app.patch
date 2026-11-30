@@ -1,0 +1,127 @@
+diff --git a/sdk/Cargo.lock b/sdk/Cargo.lock
+index 2c97727..eb0caff 100644
+--- a/sdk/Cargo.lock
++++ b/sdk/Cargo.lock
+@@ -79,6 +79,14 @@ dependencies = [
+  "cmf-wp2-ui",
+ ]
+ 
++[[package]]
++name = "claude"
++version = "0.1.0"
++dependencies = [
++ "cmf-wp2-app",
++ "cmf-wp2-ui",
++]
++
+ [[package]]
+ name = "cmf-wp2-app"
+ version = "0.1.0"
+diff --git a/sdk/Cargo.toml b/sdk/Cargo.toml
+index c340f94..0ce8001 100644
+--- a/sdk/Cargo.toml
++++ b/sdk/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver = "3"
+-members = ["cmf-wp2-app", "cmf-wp2-ui", "examples/hello", "examples/vibration-lab", "examples/motor-hog", "examples/motor-hold", "examples/agent-glow", "examples/api-demo", "examples/herdr-agents", "examples/kit-gallery", "examples/ui-gallery", "examples/lv-demo", "examples/back-owner", "examples/hr-probe", "examples/wake-probe", "examples/pixview", "examples/chats", "examples/assistant", "examples/nav", "examples/maps", "examples/spotify", "examples/photos", "examples/mail", "examples/notes", "examples/speaker", "examples/miclab", "examples/ytmusic", "examples/spplayer", "examples/recorder", "examples/atlas", "examples/browser", "examples/compass", "examples/gps-probe", "examples/widget-columns", "examples/bitmap-gallery", "examples/bitmap-stream", "examples/bitmap-lv"]
++members = ["cmf-wp2-app", "cmf-wp2-ui", "examples/hello", "examples/vibration-lab", "examples/motor-hog", "examples/motor-hold", "examples/agent-glow", "examples/api-demo", "examples/herdr-agents", "examples/kit-gallery", "examples/ui-gallery", "examples/lv-demo", "examples/back-owner", "examples/hr-probe", "examples/wake-probe", "examples/pixview", "examples/chats", "examples/assistant", "examples/claude", "examples/nav", "examples/maps", "examples/spotify", "examples/photos", "examples/mail", "examples/notes", "examples/speaker", "examples/miclab", "examples/ytmusic", "examples/spplayer", "examples/recorder", "examples/atlas", "examples/browser", "examples/compass", "examples/gps-probe", "examples/widget-columns", "examples/bitmap-gallery", "examples/bitmap-stream", "examples/bitmap-lv"]
+ 
+ [workspace.package]
+ edition = "2024"
+diff --git a/sdk/examples/chats/src/ui.rs b/sdk/examples/chats/src/ui.rs
+index 06d2300..0b6dc85 100644
+--- a/sdk/examples/chats/src/ui.rs
++++ b/sdk/examples/chats/src/ui.rs
+@@ -1258,7 +1258,7 @@ impl Ui {
+         let m = model();
+         Surface::rect(&mut s, 0, 0, 466, FEED_TOP, 0);
+         let name = if crate::ASSISTANT {
+-            if self.pending.is_some() || self.thinking { "Thinking..." } else { "Gemini" }
++            if self.pending.is_some() || self.thinking { "Thinking..." } else { crate::NAME }
+         } else {
+             m.open.and_then(|id| m.chat(id)).map(|c| c.name.as_str()).unwrap_or(m.title.as_str())
+         };
+@@ -1513,7 +1513,7 @@ impl Ui {
+     fn draw_qwerty(&self) {
+         let mut s = Dot(self.api);
+         let m = model();
+-        let to = if crate::ASSISTANT { "Gemini" } else { m.open.and_then(|id| m.chat(id)).map(|c| c.name.as_str()).unwrap_or("") };
++        let to = if crate::ASSISTANT { crate::NAME } else { m.open.and_then(|id| m.chat(id)).map(|c| c.name.as_str()).unwrap_or("") };
+         // a reply: what it answers
+         let (lead, to) = match self.reply.and_then(|i| m.msgs.get(usize::from(i))) {
+             Some(r) if crate::VOICE => ("Reply ", if r.text.as_str().is_empty() { "Photo" } else { r.text.as_str() }),
+diff --git a/sdk/examples/claude/Cargo.toml b/sdk/examples/claude/Cargo.toml
+new file mode 100644
+index 0000000..af003d8
+--- /dev/null
++++ b/sdk/examples/claude/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "claude"
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++[dependencies]
++cmf-wp2-app = { path = "../../cmf-wp2-app" }
++cmf-wp2-ui = { path = "../../cmf-wp2-ui" }
++
++[[bin]]
++name = "claude"
++bench = false
+diff --git a/sdk/examples/claude/icon.svg b/sdk/examples/claude/icon.svg
+new file mode 100644
+index 0000000..419ece6
+--- /dev/null
++++ b/sdk/examples/claude/icon.svg
+@@ -0,0 +1,6 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
++  <circle cx="48" cy="48" r="48" fill="#D97757"/>
++  <g stroke="#fff" stroke-width="7" stroke-linecap="round">
++    <path d="M48 22V74M22 48H74M30 30L66 66M66 30L30 66"/>
++  </g>
++</svg>
+diff --git a/sdk/examples/claude/src/main.rs b/sdk/examples/claude/src/main.rs
+new file mode 100644
+index 0000000..51dec01
+--- /dev/null
++++ b/sdk/examples/claude/src/main.rs
+@@ -0,0 +1,37 @@
++#![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
++//! Claude on the watch: the chats app (examples/chats) in one-conversation mode. The phone asks Claude and streams
++//! the answer back with `T` messages (examples/chats/src/model.rs).
++
++#[path = "../../pixview/src/rle.rs"]
++#[allow(dead_code)]
++mod rle;
++#[path = "../../chats/src/model.rs"]
++#[allow(dead_code)]
++mod model;
++
++pub const ASSISTANT: bool = true;
++pub const TITLE: &str = "CLAUDE";
++/// An open conversation with nothing in it yet.
++pub const EMPTY: &str = "Ask me anything";
++/// Notes: a page (title, plain text, checklists), not chat bubbles; the phone echoes what is typed.
++pub const PLAIN: bool = false;
++/// WhatsApp's voice notes: recorded and sent, played on the speaker (voice.rs).
++pub const VOICE: bool = false;
++/// Tabs under the title that filter the list (`f tab` to the phone).
++/// A list row held: delete it (after a confirm)
++pub const DELETE: bool = true;
++pub const TABS: &[&str] = &[];
++pub const QUICK_TITLE: &str = "Ask";
++/// The name at the top, beside the app's icon.
++pub const NAME: &str = "Claude";
++/// The app's colours: its accent (buttons, badges, the heading's dot), our bubbles, theirs.
++pub const ACCENT: u32 = 0xD97757;
++pub const MINE: u32 = 0x6B3A2A;
++pub const THEIRS: u32 = 0x1E1F24;
++
++#[cfg(not(any(target_os = "none", wp2_sim)))]
++fn main() {}
++
++#[cfg(any(target_os = "none", wp2_sim))]
++#[path = "../../chats/src/ui.rs"]
++mod ui;

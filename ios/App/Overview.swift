@@ -27,6 +27,8 @@ private struct Feature: Identifiable {
                 detail: hub.spotify.signedIn ? "Signed in" : "Sign in"),
         Feature(id: "Gemini", symbol: "sparkles", color: .blue, app: GeminiService.app,
                 detail: Secrets.geminiKey.isEmpty ? "Add key" : "Ready"),
+        Feature(id: "Claude", symbol: "asterisk", color: .orange, app: ClaudeService.app,
+                detail: Secrets.claudeKey.isEmpty ? "Add key" : "Ready"),
         Feature(id: "Offline Maps", symbol: "map.fill", color: .orange, app: MapsService.app, detail: "Save a region"),
         Feature(id: "Maps", symbol: "map", color: TDColor.accent, app: AtlasService.app,
                 detail: hub.atlas.nav.active ? "Navigating" : "Search, routes"),

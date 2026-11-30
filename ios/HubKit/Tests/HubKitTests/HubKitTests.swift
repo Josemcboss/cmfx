@@ -110,3 +110,12 @@ import HubKit
     let wiki = Data(#"["colombo",["Colombo"],[""],["https://en.wikipedia.org/wiki/Colombo"]]"#.utf8)
     #expect(PlainSearch.parseWikipedia(wiki) == [["Colombo - Wikipedia", "https://en.wikipedia.org/wiki/Colombo", ""]])
 }
+
+@Test func claudeStreamLines() {
+    #expect(ClaudeStream.parse(#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hola"}}"#) == .text("Hola"))
+    #expect(ClaudeStream.parse(#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"x"}}"#) == nil)
+    #expect(ClaudeStream.parse(#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}"#) == .refusal)
+    #expect(ClaudeStream.parse(#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#) == nil)
+    #expect(ClaudeStream.parse(#"data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#) == .error("Overloaded"))
+    #expect(ClaudeStream.parse("event: ping") == nil)
+}

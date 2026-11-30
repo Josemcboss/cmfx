@@ -32,6 +32,15 @@ sys.exit("no release with apps.json in '"$repo"'")' <<<"$rel" > "$out/.list"
     rm "$out/.list"
     echo "Watch apps: $tag"
 fi
+# apps built here (the workflow's Claude app): <dir>/<crate>.wp2app and <dir>/extra.json, a list like apps.json
+if [ -n "${CMFX_EXTRA_APPS:-}" ]; then
+    cp "$CMFX_EXTRA_APPS"/*.wp2app "$out/"
+    python3 - "$out/apps.json" "$CMFX_EXTRA_APPS/extra.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1])) + json.load(open(sys.argv[2]))
+json.dump(a, open(sys.argv[1], "w"))
+PY
+fi
 # each listed package is there and is an app (kind 0) with a good header
 python3 - "$out" <<'PY'
 import json, os, struct, sys, zlib

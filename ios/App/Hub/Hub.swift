@@ -20,6 +20,7 @@ import WireKit
 
     let spotify = SpotifyService()
     let gemini = GeminiService()
+    let claude = ClaudeService()
     let maps = MapsService()
     let nav = NavService()
     let photos = PhotosService()
@@ -42,7 +43,7 @@ import WireKit
     var linked: Bool { session != nil }
 
     private var services: [String: WatchService] {
-        [SpotifyService.app: spotify, GeminiService.app: gemini, MapsService.app: maps, NavService.app: nav,
+        [SpotifyService.app: spotify, GeminiService.app: gemini, ClaudeService.app: claude, MapsService.app: maps, NavService.app: nav,
          PhotosService.app: photos, MailService.app: mail, NotesService.app: notes, WhatsAppService.app: whatsapp,
          YouTubeMusicService.app: youtube, SpotifyPlayerService.app: spotifyPlayer, RecorderService.app: recorder,
          AtlasService.app: atlas, BrowserService.app: browser]
@@ -156,6 +157,11 @@ enum Secrets {
     static var geminiKey: String {
         get { (Keychain.get("gemini-key")).flatMap { $0.isEmpty ? nil : $0 } ?? built("CMFXGeminiKey") }
         set { Keychain.set("gemini-key", newValue.isEmpty ? nil : newValue) }
+    }
+    /// The user's own Anthropic API key: typed in the app only, never built in.
+    static var claudeKey: String {
+        get { Keychain.get("claude-key") ?? "" }
+        set { Keychain.set("claude-key", newValue.isEmpty ? nil : newValue) }
     }
     /// A Google Cloud OAuth client of type iOS (Gmail).
     static var googleClient: String {

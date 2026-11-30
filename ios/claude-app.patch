@@ -1,5 +1,5 @@
 diff --git a/sdk/Cargo.lock b/sdk/Cargo.lock
-index 2c97727..eb0caff 100644
+index 2c97727..403fcdb 100644
 --- a/sdk/Cargo.lock
 +++ b/sdk/Cargo.lock
 @@ -79,6 +79,14 @@ dependencies = [
@@ -17,15 +17,30 @@ index 2c97727..eb0caff 100644
  [[package]]
  name = "cmf-wp2-app"
  version = "0.1.0"
+@@ -222,6 +230,14 @@ dependencies = [
+  "cmf-wp2-ui",
+ ]
+ 
++[[package]]
++name = "remote"
++version = "0.1.0"
++dependencies = [
++ "cmf-wp2-app",
++ "wp2-core",
++]
++
+ [[package]]
+ name = "speaker"
+ version = "0.1.0"
 diff --git a/sdk/Cargo.toml b/sdk/Cargo.toml
-index c340f94..0ce8001 100644
+index c340f94..0514523 100644
 --- a/sdk/Cargo.toml
 +++ b/sdk/Cargo.toml
 @@ -1,6 +1,6 @@
  [workspace]
  resolver = "3"
 -members = ["cmf-wp2-app", "cmf-wp2-ui", "examples/hello", "examples/vibration-lab", "examples/motor-hog", "examples/motor-hold", "examples/agent-glow", "examples/api-demo", "examples/herdr-agents", "examples/kit-gallery", "examples/ui-gallery", "examples/lv-demo", "examples/back-owner", "examples/hr-probe", "examples/wake-probe", "examples/pixview", "examples/chats", "examples/assistant", "examples/nav", "examples/maps", "examples/spotify", "examples/photos", "examples/mail", "examples/notes", "examples/speaker", "examples/miclab", "examples/ytmusic", "examples/spplayer", "examples/recorder", "examples/atlas", "examples/browser", "examples/compass", "examples/gps-probe", "examples/widget-columns", "examples/bitmap-gallery", "examples/bitmap-stream", "examples/bitmap-lv"]
-+members = ["cmf-wp2-app", "cmf-wp2-ui", "examples/hello", "examples/vibration-lab", "examples/motor-hog", "examples/motor-hold", "examples/agent-glow", "examples/api-demo", "examples/herdr-agents", "examples/kit-gallery", "examples/ui-gallery", "examples/lv-demo", "examples/back-owner", "examples/hr-probe", "examples/wake-probe", "examples/pixview", "examples/chats", "examples/assistant", "examples/claude", "examples/nav", "examples/maps", "examples/spotify", "examples/photos", "examples/mail", "examples/notes", "examples/speaker", "examples/miclab", "examples/ytmusic", "examples/spplayer", "examples/recorder", "examples/atlas", "examples/browser", "examples/compass", "examples/gps-probe", "examples/widget-columns", "examples/bitmap-gallery", "examples/bitmap-stream", "examples/bitmap-lv"]
++members = ["cmf-wp2-app", "cmf-wp2-ui", "examples/hello", "examples/vibration-lab", "examples/motor-hog", "examples/motor-hold", "examples/agent-glow", "examples/api-demo", "examples/herdr-agents", "examples/kit-gallery", "examples/ui-gallery", "examples/lv-demo", "examples/back-owner", "examples/hr-probe", "examples/wake-probe", "examples/pixview", "examples/chats", "examples/assistant", "examples/claude", "examples/remote", "examples/nav", "examples/maps", "examples/spotify", "examples/photos", "examples/mail", "examples/notes", "examples/speaker", "examples/miclab", "examples/ytmusic", "examples/spplayer", "examples/recorder", "examples/atlas", "examples/browser", "examples/compass", "examples/gps-probe", "examples/widget-columns", "examples/bitmap-gallery", "examples/bitmap-stream", "examples/bitmap-lv"]
  
  [workspace.package]
  edition = "2024"
@@ -125,3 +140,213 @@ index 0000000..51dec01
 +#[cfg(any(target_os = "none", wp2_sim))]
 +#[path = "../../chats/src/ui.rs"]
 +mod ui;
+diff --git a/sdk/examples/remote/Cargo.toml b/sdk/examples/remote/Cargo.toml
+new file mode 100644
+index 0000000..e2a7a68
+--- /dev/null
++++ b/sdk/examples/remote/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "remote"
++edition.workspace = true
++license.workspace = true
++version.workspace = true
++
++[dependencies]
++cmf-wp2-app = { path = "../../cmf-wp2-app" }
++
++[dev-dependencies]
++wp2-core = { path = "../../../fw/wp2-core" }
++
++[[bin]]
++name = "remote"
++bench = false
+diff --git a/sdk/examples/remote/icon.svg b/sdk/examples/remote/icon.svg
+new file mode 100644
+index 0000000..de2bd0d
+--- /dev/null
++++ b/sdk/examples/remote/icon.svg
+@@ -0,0 +1,6 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
++  <circle cx="48" cy="48" r="48" fill="#D71921"/>
++  <path d="M38 62V28L66 22V56" stroke="#fff" stroke-width="6" fill="none" stroke-linecap="round"/>
++  <circle cx="31" cy="64" r="9" fill="#fff"/>
++  <circle cx="59" cy="58" r="9" fill="#fff"/>
++</svg>
+diff --git a/sdk/examples/remote/src/main.rs b/sdk/examples/remote/src/main.rs
+new file mode 100644
+index 0000000..4839614
+--- /dev/null
++++ b/sdk/examples/remote/src/main.rs
+@@ -0,0 +1,63 @@
++//! A remote for the phone's music on the watch's own widgets: title and artist, previous, play or pause, next and
++//! volume, sent as the stock music controls send them (`Api::media_key`). BUTTON exits.
++#![cfg_attr(target_os = "none", no_std, no_main)]
++
++#[cfg_attr(not(target_os = "none"), allow(dead_code))]
++mod screen;
++
++#[cfg(not(target_os = "none"))]
++fn main() {}
++
++#[cfg(target_os = "none")]
++mod device {
++    use crate::screen::{self, KEYS, PLAY};
++    use cmf_wp2_app::lv::Batch;
++    use cmf_wp2_app::{Api, BUTTON, LV, MEDIA, MEDIA_PAUSE};
++
++    cmf_wp2_app::entry!(main);
++    cmf_wp2_app::app_icon!();
++
++    const CLICKED: i16 = 7; // LVGL 8.3 event code
++
++    fn main(api: &'static Api) -> i32 {
++        let Some(lv) = api.lv() else { return -95 }; // loader older than ABI 1.2
++        let Some(mut b) = Batch::new() else { return -1 };
++        if screen::fonts(&mut b).and_then(|_| b.submit(&lv)).is_err() {
++            return 1;
++        }
++        let Ok(s) = screen::build(&mut b) else { return 2 };
++        if b.submit(&lv).is_err() {
++            return 2;
++        }
++        if api.media_bind(Some(s.title), Some(s.artist)) != 0 {
++            let _ = b.text(s.status, "Update App Loader").and_then(|_| b.submit(&lv));
++        }
++        let mut playing = false;
++        loop {
++            let Some(e) = api.event(u32::MAX) else { continue };
++            let r = match e.kind {
++                BUTTON => return 0,
++                MEDIA => {
++                    playing = e.x == 1;
++                    b.text(s.status, screen::status(e.y == 1))
++                        .and_then(|_| b.text(s.labels[PLAY], screen::play_text(playing)))
++                }
++                LV if e.y == CLICKED => {
++                    let Some(i) = s.keys.iter().position(|k| k.0 == e.x as u16) else { continue };
++                    let cmd = if i == PLAY && playing { MEDIA_PAUSE } else { KEYS[i].1 };
++                    let sent = api.media_key(cmd) == 0;
++                    if sent && i == PLAY {
++                        // the button answers at once; the phone's next state corrects it
++                        playing = !playing;
++                    }
++                    b.text(s.status, screen::status(sent))
++                        .and_then(|_| b.text(s.labels[PLAY], screen::play_text(playing)))
++                }
++                _ => continue,
++            };
++            if r.is_ok() {
++                let _ = b.submit(&lv);
++            }
++        }
++    }
++}
+diff --git a/sdk/examples/remote/src/screen.rs b/sdk/examples/remote/src/screen.rs
+new file mode 100644
+index 0000000..b344970
+--- /dev/null
++++ b/sdk/examples/remote/src/screen.rs
+@@ -0,0 +1,102 @@
++//! One round screen: status, title and artist on top, three transport buttons in the middle, volume below.
++
++use cmf_wp2_app::lv::*;
++use cmf_wp2_app::stock;
++use cmf_wp2_app::{MEDIA_NEXT, MEDIA_PLAY, MEDIA_PREV, MEDIA_VOLUME_DOWN, MEDIA_VOLUME_UP};
++
++/// The buttons: text, command, width, height, offset from the screen's centre.
++pub const KEYS: [(&str, u8, i32, i32, i16, i16); 5] = [
++    ("<<", MEDIA_PREV, 110, 110, -140, 30),
++    ("Play", MEDIA_PLAY, 150, 130, 0, 30),
++    (">>", MEDIA_NEXT, 110, 110, 140, 30),
++    ("Vol -", MEDIA_VOLUME_DOWN, 130, 76, -72, 150),
++    ("Vol +", MEDIA_VOLUME_UP, 130, 76, 72, 150),
++];
++pub const PLAY: usize = 1;
++
++pub fn play_text(playing: bool) -> &'static str {
++    if playing { "Pause" } else { "Play" }
++}
++
++pub fn status(linked: bool) -> &'static str {
++    if linked { "" } else { "No phone music" }
++}
++
++pub struct Screen {
++    pub status: Obj,
++    pub title: Obj,
++    pub artist: Obj,
++    pub keys: [Obj; 5],
++    pub labels: [Obj; 5],
++}
++
++/// First batch: the system font on its own (a missing font file stops the batch there).
++pub fn fonts(b: &mut Batch) -> Result<(), LvError> {
++    stock::font(b)
++}
++
++fn label(b: &mut Batch, parent: Obj, y: i16, w: i32, color: i32, text: &str) -> Result<Obj, LvError> {
++    let l = b.create(Class::Label, parent)?;
++    b.size(l, w, 44)?;
++    b.style(l, Prop::TextAlign, 0, 2)?; // LV_TEXT_ALIGN_CENTER
++    b.style(l, Prop::TextColor, 0, color)?;
++    b.align(l, Align::Center, 0, y)?;
++    b.text(l, text)?;
++    Ok(l)
++}
++
++pub fn build(b: &mut Batch) -> Result<Screen, LvError> {
++    stock::theme(b)?;
++    let page = b.create(Class::Obj, ROOT)?;
++    b.size(page, stock::SCREEN, stock::SCREEN)?;
++    let bare = [Prop::PadTop, Prop::PadBottom, Prop::PadLeft, Prop::PadRight, Prop::BorderWidth, Prop::Radius, Prop::BgOpa];
++    for p in bare {
++        b.style(page, p, 0, 0)?;
++    }
++    b.flags(page, &[], &[Flag::Scrollable])?;
++    let status = label(b, page, -180, 300, stock::ACCENT, "")?;
++    let title = label(b, page, -122, 360, stock::WHITE, "Music")?;
++    let artist = label(b, page, -76, 380, stock::GREY, "")?;
++    let mut s = Screen { status, title, artist, keys: [ROOT; 5], labels: [ROOT; 5] };
++    for (i, (text, _, w, h, x, y)) in KEYS.into_iter().enumerate() {
++        let k = b.create(Class::Btn, page)?;
++        b.size(k, w, h)?;
++        b.align(k, Align::Center, x, y)?;
++        b.style(k, Prop::BgColor, 0, if i == PLAY { stock::ACCENT } else { stock::ROW_BG })?;
++        b.style(k, Prop::BgColor, stock::PRESSED, stock::ROW_PRESSED)?;
++        b.style(k, Prop::BgOpa, 0, 255)?;
++        b.style(k, Prop::Radius, 0, stock::CIRCLE)?;
++        b.events(k, &[Ev::Clicked])?;
++        let l = b.create(Class::Label, k)?;
++        b.text(l, text)?;
++        b.align(l, Align::Center, 0, 0)?;
++        (s.keys[i], s.labels[i]) = (k, l);
++    }
++    Ok(s)
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use std::boxed::Box;
++    use wp2_core::lvcmd::{self, Table};
++
++    #[test]
++    fn screen_validates() {
++        let mut b = Batch::with_buf(Box::leak(Box::new([0; BUF])));
++        build(&mut b).unwrap();
++        // the theme needs the system font
++        assert_eq!(lvcmd::validate(b.bytes(), &Table::new(), 1 << stock::FONT), Ok(()));
++    }
++
++    #[test]
++    fn buttons_stay_on_the_round_screen() {
++        for (text, _, w, h, x, y) in KEYS {
++            // the outer end of each button's centre line, and its bottom, are inside the circle
++            let (edge, y) = (i32::from(x).abs() + w / 2, i32::from(y));
++            assert!(edge * edge + y * y <= 233 * 233, "{text}");
++            assert!(y + h / 2 <= 233, "{text}");
++        }
++    }
++}

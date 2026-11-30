@@ -62,8 +62,8 @@ jobs:
           command -v uv >/dev/null || brew install uv
           (cd "$sdk" && uv run --locked wp2apps pack loader-wp3.bin --elf "$elf" --kind loader --model wp3             --name loader --version 1 --output "$RUNNER_TEMP/loader-wp3.wp2app")
           echo "CMFX_LOADER=$RUNNER_TEMP/loader-wp3.wp2app" >> "$GITHUB_ENV"
-      # the Claude watch app, built from source: InukaAsith's chats app plus ios/claude-app.patch
-      - name: Claude watch app
+      # the Claude and Music watch apps, built from source: InukaAsith's chats app plus ios/claude-app.patch
+      - name: Claude and Music watch apps
         run: |
           sdk="$RUNNER_TEMP/claude-sdk"; out="$RUNNER_TEMP/extra-apps"; mkdir -p "$out"
           git clone -q https://github.com/InukaAsith/cmf-watch-sdk "$sdk"
@@ -74,8 +74,9 @@ jobs:
           (cd "$sdk/sdk" && rustup target add thumbv7em-none-eabi && rustup component add llvm-tools)
           bin="$(cd "$sdk/sdk" && rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
           PATH="$bin:$PATH" "$sdk/scripts/build-app" claude 1 Claude
-          cp "$sdk/target/claude.wp2app" "$out/"
-          printf '[{"file":"claude.wp2app","name":"Claude","version":1}]\n' > "$out/extra.json"
+          PATH="$bin:$PATH" "$sdk/scripts/build-app" remote 1 Music
+          cp "$sdk/target/claude.wp2app" "$sdk/target/remote.wp2app" "$out/"
+          printf '[{"file":"claude.wp2app","name":"Claude","version":1},{"file":"remote.wp2app","name":"Music","version":1}]\n' > "$out/extra.json"
           echo "CMFX_EXTRA_APPS=$out" >> "$GITHUB_ENV"
       - name: Build
         env:

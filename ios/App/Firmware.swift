@@ -66,7 +66,7 @@ enum BundledLoader {
 
     /// The store's patched firmware has a newer stub than the watch.
     func firmwareUpdate(_ state: LoaderState?) -> Bool {
-        guard let state, let fw = check?.firmware else { return false }
+        guard let state, state.stub.model == 1, let fw = check?.firmware else { return false }
         return fw.stub > Int(state.stub.version)
     }
 
@@ -258,6 +258,14 @@ struct FirmwareView: View {
                 }
             }
 
+            // the store and checkOtaTarget only know the Watch Pro 2: the 3 Pro gets no firmware row to press
+            if state?.stub.model == 2 {
+                Section {
+                    Text("Watch 3 Pro: firmware is installed with cmf-watch-sdk, not from CMFX.").foregroundStyle(.secondary)
+                } header: {
+                    Text("Firmware")
+                }
+            } else {
             Section {
                 if let fw = model.check?.firmware {
                     VStack(spacing: 10) {
@@ -322,6 +330,7 @@ struct FirmwareView: View {
                     }
                     if let error = model.error { Text(error).foregroundStyle(.red) }
                 }
+            }
             }
         }
         .navigationTitle("Firmware")

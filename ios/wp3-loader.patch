@@ -1,24 +1,49 @@
-diff --git a/fw/wp2-core/src/fs.rs b/fw/wp2-core/src/fs.rs
-index 12ad993..dab8e6f 100644
---- a/fw/wp2-core/src/fs.rs
-+++ b/fw/wp2-core/src/fs.rs
-@@ -7,6 +7,8 @@ pub type File = [u8; 0x2C];
- pub const READ: u8 = 1;
- pub const WRITE: u8 = 2;
- pub const CREATE: u8 = 0x10;
-+/// Zephyr FS_O_APPEND: every write goes to the end.
-+pub const APPEND: u8 = 0x20;
- const ENOTSUP: i32 = -134;
- 
- fn terminated(path: &[u8]) -> bool {
 diff --git a/fw/wp2-core/src/gps.rs b/fw/wp2-core/src/gps.rs
-index ea757e8..3bd38c5 100644
+index f4fadb9..3bd38c5 100644
 --- a/fw/wp2-core/src/gps.rs
 +++ b/fw/wp2-core/src/gps.rs
-@@ -39,6 +39,37 @@ pub fn event(fix: &[u8; FIX_LEN]) -> Event {
-     Event { kind: GPS, x: fix[16].into(), y: fix[17].into(), ..Event::default() }
+@@ -18,12 +18,15 @@ pub const FIX_LEN: usize = 20;
+ /// Stock info block (0x38016C40, written by the NMEA parser 0x10197D40 on gps_service) to the app's fix. `ms`: the
+ /// loader's clock when it was read. Degrees are f64 in the block; the app gets 1e-7 degrees.
+ pub fn fix(raw: &[u8; RAW_LEN], ms: u32) -> [u8; FIX_LEN] {
+-    let u64_at = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
++    let f64_at = |o: usize| f64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+     let u32_at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
++    // rounded (core has no f64::round); `as` saturates, NaN gives 0
++    let e7 = |deg: f64| (deg * 1e7 + if deg < 0.0 { -0.5 } else { 0.5 }) as i32;
++    let alt_m = f32::from_bits(u32_at(0x48));
+     let mut out = [0u8; FIX_LEN];
+-    out[0..4].copy_from_slice(&f64_scaled(u64_at(0x38), 10_000_000).to_le_bytes());
+-    out[4..8].copy_from_slice(&f64_scaled(u64_at(0x40), 10_000_000).to_le_bytes());
+-    out[8..12].copy_from_slice(&f32_scaled(u32_at(0x48), 10).to_le_bytes());
++    out[0..4].copy_from_slice(&e7(f64_at(0x38)).to_le_bytes());
++    out[4..8].copy_from_slice(&e7(f64_at(0x40)).to_le_bytes());
++    out[8..12].copy_from_slice(&((alt_m * 10.0 + if alt_m < 0.0 { -0.5 } else { 0.5 }) as i32).to_le_bytes());
+     out[12..16].copy_from_slice(&ms.to_le_bytes());
+     out[16] = u32_at(0x4C).min(255) as u8; // GGA fix quality, 0 = no fix
+     out[17] = u32_at(0x50).min(255) as u8; // satellites in use
+@@ -31,48 +34,40 @@ pub fn fix(raw: &[u8; RAW_LEN], ms: u32) -> [u8; FIX_LEN] {
+     out
  }
  
+-// The block's floats × a scale, rounded half away from zero, saturating, NaN 0, in integers only: the loader is
+-// soft-float, and f64 arithmetic pulled ~2 KiB of compiler-builtins into its 64 KiB.
+-
+-/// An f64's bits × `scale`, rounded.
+-pub fn f64_scaled(bits: u64, scale: u32) -> i32 {
+-    let exp = ((bits >> 52) & 0x7FF) as i32;
+-    let frac = bits & ((1 << 52) - 1);
+-    scaled(bits >> 63 != 0, exp, frac | 1 << 52, 1075, frac, 0x7FF, scale)
++/// GPS event: `x` = fix quality (0 = none), `y` = satellites in use. The values come with `Api::gps_fix`.
++pub fn event(fix: &[u8; FIX_LEN]) -> Event {
++    Event { kind: GPS, x: fix[16].into(), y: fix[17].into(), ..Event::default() }
+ }
+ 
+-/// An f32's bits × `scale`, rounded.
+-pub fn f32_scaled(bits: u32, scale: u32) -> i32 {
+-    let exp = ((bits >> 23) & 0xFF) as i32;
+-    let frac = u64::from(bits & ((1 << 23) - 1));
+-    scaled(bits >> 31 != 0, exp, frac | 1 << 23, 150, frac, 0xFF, scale)
 +/// Minutes of the day as 12-hour time, NUL-ended: 0:05 → "12:05", 18:07 → "6:07".
 +pub fn clock12(minute: u16) -> [u8; 6] {
 +    let (h, m) = ((minute / 60 % 24) as u8, (minute % 60) as u8);
@@ -28,8 +53,27 @@ index ea757e8..3bd38c5 100644
 +    } else {
 +        [b'0' + h, b':', b'0' + m / 10, b'0' + m % 10, 0, 0]
 +    }
-+}
-+
+ }
+ 
+-/// value = m · 2^(exp − bias); exp 0 is zero or subnormal (far below 1 / scale: 0), exp `max` infinity or NaN.
+-fn scaled(neg: bool, exp: i32, m: u64, bias: i32, frac: u64, max: i32, scale: u32) -> i32 {
+-    if exp == 0 || (exp == max && frac != 0) {
+-        return 0;
+-    }
+-    let sat = if neg { i32::MIN } else { i32::MAX };
+-    if exp == max || exp >= bias {
+-        // infinite, or at least 2^(mantissa bits): saturated (for an f32 × 10 that is from 8.4e6, far past any GPS
+-        // altitude; an f64 there is past any i32 once scaled)
+-        return sat;
+-    }
+-    let p = u128::from(m) * u128::from(scale);
+-    let shift = (bias - exp) as u32;
+-    let q = if shift >= 127 { 0 } else { (p + (1u128 << (shift - 1))) >> shift };
+-    match (neg, q) {
+-        (false, q) if q > i32::MAX as u128 => i32::MAX,
+-        (true, q) if q > 1u128 << 31 => i32::MIN,
+-        (false, q) => q as i32,
+-        (true, q) => (q as i64).wrapping_neg() as i32,
 +/// A GPS level from the fix quality and satellites in use: 0 looking, 1-3 bars.
 +pub fn bars(fix: u8, sats: u8) -> u8 {
 +    match (fix, sats) {
@@ -37,9 +81,12 @@ index ea757e8..3bd38c5 100644
 +        (_, 8..) => 3,
 +        (_, 5..) => 2,
 +        _ => 1,
-+    }
-+}
-+
+     }
+ }
+ 
+-/// GPS event: `x` = fix quality (0 = none), `y` = satellites in use. The values come with `Api::gps_fix`.
+-pub fn event(fix: &[u8; FIX_LEN]) -> Event {
+-    Event { kind: GPS, x: fix[16].into(), y: fix[17].into(), ..Event::default() }
 +#[cfg(test)]
 +mod status_tests {
 +    #[test]
@@ -48,71 +95,93 @@ index ea757e8..3bd38c5 100644
 +        assert_eq!(&super::clock12(18 * 60 + 7), b"6:07\0\0");
 +        assert_eq!([(0, 9), (1, 8), (1, 5), (1, 4)].map(|(f, n)| super::bars(f, n)), [0, 3, 2, 1]);
 +    }
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-diff --git a/fw/wp2-core/src/layout.rs b/fw/wp2-core/src/layout.rs
-index 352a172..bcd0be0 100644
---- a/fw/wp2-core/src/layout.rs
-+++ b/fw/wp2-core/src/layout.rs
-@@ -38,6 +38,11 @@ pub fn slot_path(slot: u8, tmp: bool) -> [u8; 24] {
-     file_path(slot, if tmp { b"tmp" } else { b"pkg" })
  }
  
-+// which app the slot's named files (FILE: N_<name>) belong to: its package name (the loader's owner.rs)
-+pub fn owner_path(slot: u8) -> [u8; 24] {
-+    file_path(slot, b"own")
-+}
-+
- // the app's data file (docs/abi-1.1.md, Storage): N.dat, and N.new while a save is in flight
- pub fn data_path(slot: u8, new: bool) -> [u8; 24] {
-     file_path(slot, if new { b"new" } else { b"dat" })
+ #[cfg(test)]
+@@ -101,32 +96,6 @@ mod tests {
+         assert_eq!(event(&f), Event { kind: GPS, x: 1, y: 8, ..Event::default() });
+     }
+ 
+-    #[test]
+-    fn integer_scaling_matches_the_float_maths() {
+-        let f = |v: f64| (v * 1e7 + if v < 0.0 { -0.5 } else { 0.5 }) as i32;
+-        let g = |v: f32| (v * 10.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i32;
+-        // (exact half-way values, 0.5e-7 apart, can differ by one: the float sum rounds first; this is exact)
+-        assert_eq!(f64_scaled(0.00000005f64.to_bits(), 10_000_000), 0);
+-        for v in [0.0, -0.0, 6.9271, 79.8612, -33.8688197, 151.2092955, 89.9999999, -179.9999999, 1e-9, -1e-9,
+-                  214.7483647, 214.7483648, -214.7483648, -300.0, 1e300,
+-                  f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::MIN_POSITIVE / 2.0] {
+-            assert_eq!(f64_scaled(v.to_bits(), 10_000_000), f(v), "{v}");
+-        }
+-        for v in [0.0f32, 123.4, -12.0, 8848.86, -430.5, 0.05, -0.05, 0.04, 3.0e9, f32::NAN, f32::INFINITY] {
+-            assert_eq!(f32_scaled(v.to_bits(), 10), g(v), "{v}");
+-        }
+-        // a sweep of coordinates
+-        let mut x = 0x1234_5678u32;
+-        for _ in 0..20_000 {
+-            x ^= x << 13;
+-            x ^= x >> 17;
+-            x ^= x << 5;
+-            let v = (f64::from(x) / f64::from(u32::MAX) - 0.5) * 360.0;
+-            let (a, b) = (f64_scaled(v.to_bits(), 10_000_000), f(v));
+-            assert!((a - b).abs() <= 1, "{v}: {a} {b}");
+-        }
+-    }
+-
+     #[test]
+     fn no_fix_is_zeros() {
+         let f = fix(&[0; RAW_LEN], 7);
 diff --git a/fw/wp2-core/src/lvcmd.rs b/fw/wp2-core/src/lvcmd.rs
-index 374fdd1..d0db8fe 100644
+index 168681a..d0db8fe 100644
 --- a/fw/wp2-core/src/lvcmd.rs
 +++ b/fw/wp2-core/src/lvcmd.rs
-@@ -645,6 +645,96 @@ pub const MEDIA_PAUSE: u8 = 2;
- pub const MEDIA_PREV: u8 = 3;
- pub const MEDIA_NEXT: u8 = 4;
+@@ -618,9 +618,36 @@ pub fn sensor(buf: &[u8]) -> Option<(u8, bool)> {
+     }
+ }
  
-+/// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
++/// GPS_FIX record (op 0x18, handle 0, payload = `gps::FIX_LEN` bytes the loader overwrites with the latest fix),
++/// alone in a batch (docs/abi-1.4.md, "GPS"). On an older loader op 0x18 is `Malformed` (-22).
++pub fn gps_fix(buf: &[u8]) -> bool {
++    buf.len() == 4 + crate::gps::FIX_LEN && buf[..4] == [0x18, crate::gps::FIX_LEN as u8, 0, 0]
++}
++
++/// LV_DIR_LEFT / LV_DIR_RIGHT.
++pub const DIR_LEFT: u8 = 1;
++pub const DIR_RIGHT: u8 = 2;
++
++/// Scroll directions of the tile added as column `col` of a horizontal pager, as the stock `sport1_view` sets its
++/// three (2, 3, 1): the first goes right, the newest (last) left; the one before the newest gains RIGHT
++/// (`prev`, None for the first).
++pub fn hpage_dirs(col: u32) -> (u8, Option<u8>) {
++    match col {
++        0 => (DIR_RIGHT, None),
++        1 => (DIR_LEFT, Some(DIR_RIGHT)),
++        _ => (DIR_LEFT, Some(DIR_LEFT | DIR_RIGHT)),
++    }
++}
++
++/// MEDIA_KEY commands (ux2sys 0x4E, as the stock music view and workout screen send them).
++pub const MEDIA_PLAY: u8 = 1;
++pub const MEDIA_PAUSE: u8 = 2;
++pub const MEDIA_PREV: u8 = 3;
++pub const MEDIA_NEXT: u8 = 4;
++
+ /// FILE record (op 0x16, handle 0), alone in a batch: the app's own files on NAND, for data bigger than the 4 KiB
+-/// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `skip: u32` LE → bytes
+-/// read, which land in the record itself from its first byte (as many as the record is long); 2 write (replaces), 3 append, rest = the data → bytes written;
 +/// blob (offline map tiles). `[0x16, 0, 0, 0, cmd, name_len, name…, rest…]`: cmd 1 read, rest = `ptr: u32, cap: u32`
 +/// LE (a buffer in the app block) → bytes read; 2 write (replaces), 3 append, rest = the data → bytes written;
-+/// 4 delete. Names: 1..=FILE_NAME_MAX of `[a-z0-9_.]`. On an older loader op 0x16 is `Malformed` (-22).
-+#[derive(Debug, PartialEq)]
-+pub enum FileCmd<'a> {
-+    Read { name: &'a [u8], skip: u32 },
-+    Write { name: &'a [u8], data: &'a [u8], append: bool },
-+    Delete { name: &'a [u8] },
-+    /// The stock emoji font (`/NAND:C/emoji28.font`, read-only: the 52 emoji the stock notifications draw), from
-+    /// byte `skip`. Op 5 with the name `emoji`; an older loader refuses it (-22).
-+    Emoji { skip: u32 },
-+}
-+
-+pub const FILE_NAME_MAX: usize = 20;
-+
-+pub fn file(buf: &[u8]) -> Option<FileCmd<'_>> {
-+    let [0x16, 0, 0, 0, cmd, n, rest @ ..] = buf else { return None };
-+    let n = usize::from(*n);
-+    if n == 0 || n > FILE_NAME_MAX || rest.len() < n {
-+        return None;
-+    }
-+    let (name, rest) = rest.split_at(n);
-+    if !name.iter().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.')) || name[0] == b'.' {
-+        return None;
-+    }
-+    let u = |i: usize| u32::from_le_bytes([rest[i], rest[i + 1], rest[i + 2], rest[i + 3]]);
-+    match cmd {
-+        1 if rest.len() >= 4 => Some(FileCmd::Read { name, skip: u(0) }),
-+        2 | 3 => Some(FileCmd::Write { name, data: rest, append: *cmd == 3 }),
-+        4 if rest.is_empty() => Some(FileCmd::Delete { name }),
-+        5 if rest.len() >= 4 && name == b"emoji" => Some(FileCmd::Emoji { skip: u(0) }),
-+        _ => None,
-+    }
-+}
-+
+ /// 4 delete. Names: 1..=FILE_NAME_MAX of `[a-z0-9_.]`. On an older loader op 0x16 is `Malformed` (-22).
+ #[derive(Debug, PartialEq)]
+ pub enum FileCmd<'a> {
+@@ -654,32 +681,59 @@ pub fn file(buf: &[u8]) -> Option<FileCmd<'_>> {
+     }
+ }
+ 
+-/// GPS_FIX record (op 0x18, handle 0, payload = `gps::FIX_LEN` bytes the loader overwrites with the latest fix),
+-/// alone in a batch (docs/abi-1.4.md, "GPS"). On an older loader op 0x18 is `Malformed` (-22).
+-pub fn gps_fix(buf: &[u8]) -> bool {
+-    buf.len() == 4 + crate::gps::FIX_LEN && buf[..4] == [0x18, crate::gps::FIX_LEN as u8, 0, 0]
 +/// AUDIO record (op 0x18, handle 0), alone in a batch: the speaker (docs/abi-1.4.md, "Audio"). `[0x18, n, 0, 0,
 +/// cmd, …]`: 1 OPEN `[rate_khz]` (8, 16, 24, 32 or 48; 16-bit mono PCM), 2 WRITE `[ptr u32, len u32]` (LE, a
 +/// buffer in the app block; even len) → bytes taken, 3 CLOSE, 4 VOLUME `[percent]` (0..=100), 5 STATE → bytes
@@ -128,10 +197,21 @@ index 374fdd1..d0db8fe 100644
 +    MicOpen,
 +    MicRead { ptr: u32, len: u32 },
 +    MicClose,
-+}
-+
+ }
+ 
+-/// LV_DIR_LEFT / LV_DIR_RIGHT.
+-pub const DIR_LEFT: u8 = 1;
+-pub const DIR_RIGHT: u8 = 2;
 +pub const AUDIO_RATES_KHZ: [u8; 5] = [8, 16, 24, 32, 48];
-+
+ 
+-/// Scroll directions of the tile added as column `col` of a horizontal pager, as the stock `sport1_view` sets its
+-/// three (2, 3, 1): the first goes right, the newest (last) left; the one before the newest gains RIGHT
+-/// (`prev`, None for the first).
+-pub fn hpage_dirs(col: u32) -> (u8, Option<u8>) {
+-    match col {
+-        0 => (DIR_RIGHT, None),
+-        1 => (DIR_LEFT, Some(DIR_RIGHT)),
+-        _ => (DIR_LEFT, Some(DIR_LEFT | DIR_RIGHT)),
 +pub fn audio(buf: &[u8]) -> Option<AudioCmd> {
 +    let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
 +    match *buf {
@@ -146,9 +226,14 @@ index 374fdd1..d0db8fe 100644
 +        [0x18, 9, 0, 0, 7, ref rest @ ..] if rest.len() == 8 => Some(AudioCmd::MicRead { ptr: u(&rest[..4]), len: u(&rest[4..]) }),
 +        [0x18, 1, 0, 0, 8] => Some(AudioCmd::MicClose),
 +        _ => None,
-+    }
-+}
-+
+     }
+ }
+ 
+-/// MEDIA_KEY commands (ux2sys 0x4E, as the stock music view and workout screen send them).
+-pub const MEDIA_PLAY: u8 = 1;
+-pub const MEDIA_PAUSE: u8 = 2;
+-pub const MEDIA_PREV: u8 = 3;
+-pub const MEDIA_NEXT: u8 = 4;
 +/// The stock volume level for `percent` of `max` (0 only for 0 %).
 +pub fn audio_level(percent: u8, max: u8) -> u8 {
 +    if percent == 0 || max == 0 {
@@ -166,18 +251,56 @@ index 374fdd1..d0db8fe 100644
 +        _ => None,
 +    }
 +}
-+
+ 
  /// MEDIA_KEY record (op 0x16, handle 0, payload `[cmd]`, cmd 1 play, 2 pause, 3 previous, 4 next, 5 volume up,
  /// 6 volume down), alone in a batch (docs/abi-1.4.md, "Music"). On an older loader op 0x16 is `Malformed` (-22);
- /// the loaders of 2026-11-16 to 2026-11-19 answer `-22` to 5 and 6.
-@@ -737,6 +827,79 @@ pub fn media_info(buf: &[u8; 0x82]) -> (&[u8], &[u8]) {
+@@ -773,48 +827,30 @@ pub fn media_info(buf: &[u8; 0x82]) -> (&[u8], &[u8]) {
      (field(&buf[..0x40]), field(&buf[0x41..0x81]))
  }
  
+-/// AUDIO record (op 0x18, handle 0), alone in a batch: the speaker (docs/abi-1.4.md, "Audio"). `[0x18, n, 0, 0,
+-/// cmd, …]`: 1 OPEN `[rate_khz]` (8, 16, 24, 32 or 48; 16-bit mono PCM), 2 WRITE `[ptr u32, len u32]` (LE, a
+-/// buffer in the app block; even len) → bytes taken, 3 CLOSE, 4 VOLUME `[percent]` (0..=100), 5 STATE → bytes
+-/// still queued, or a negative error. On an older loader op 0x18 is `Malformed` (-22).
+-#[derive(Debug, PartialEq)]
+-pub enum AudioCmd {
+-    Open { rate_khz: u8 },
+-    Write { ptr: u32, len: u32 },
+-    Close,
+-    Volume { percent: u8 },
+-    State,
+-    /// The mic: 16 kHz mono 16-bit PCM while open (mic.rs).
+-    MicOpen,
+-    MicRead { ptr: u32, len: u32 },
+-    MicClose,
+-}
+-
+-pub const AUDIO_RATES_KHZ: [u8; 5] = [8, 16, 24, 32, 48];
+-
+-pub fn audio(buf: &[u8]) -> Option<AudioCmd> {
+-    let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+-    match *buf {
+-        [0x18, 2, 0, 0, 1, rate_khz] if AUDIO_RATES_KHZ.contains(&rate_khz) => Some(AudioCmd::Open { rate_khz }),
+-        [0x18, 9, 0, 0, 2, ref rest @ ..] if rest.len() == 8 && u(&rest[4..]) % 2 == 0 => {
+-            Some(AudioCmd::Write { ptr: u(&rest[..4]), len: u(&rest[4..]) })
+-        }
+-        [0x18, 1, 0, 0, 3] => Some(AudioCmd::Close),
+-        [0x18, 2, 0, 0, 4, percent @ 0..=100] => Some(AudioCmd::Volume { percent }),
+-        [0x18, 1, 0, 0, 5] => Some(AudioCmd::State),
+-        [0x18, 1, 0, 0, 6] => Some(AudioCmd::MicOpen),
+-        [0x18, 9, 0, 0, 7, ref rest @ ..] if rest.len() == 8 => Some(AudioCmd::MicRead { ptr: u(&rest[..4]), len: u(&rest[4..]) }),
+-        [0x18, 1, 0, 0, 8] => Some(AudioCmd::MicClose),
+-        _ => None,
+-    }
+-}
 +#[cfg(test)]
 +mod file_tests {
 +    use super::*;
-+
+ 
+-/// The stock volume level for `percent` of `max` (0 only for 0 %).
+-pub fn audio_level(percent: u8, max: u8) -> u8 {
+-    if percent == 0 || max == 0 {
+-        return 0;
 +    #[test]
 +    fn file_records() {
 +        let mut r = std::vec![0x16, 0, 0, 0, 1, 3, b'a', b'_', b'1'];
@@ -197,73 +320,47 @@ index 374fdd1..d0db8fe 100644
 +        assert_eq!(file(&[0x16, 0, 0, 0, 4, 3, b'a', b'/', b'b']), None);
 +        assert_eq!(file(&[0x16, 0, 0, 0, 4, 1, b'A']), None);
 +        assert_eq!(file(&[0x16, 0, 0, 0, 4, 0]), None);
-+    }
-+}
-+
-+#[cfg(test)]
-+mod audio_tests {
-+    use super::*;
-+
-+    #[test]
-+    fn audio_records() {
-+        assert_eq!(audio(&[0x18, 2, 0, 0, 1, 16]), Some(AudioCmd::Open { rate_khz: 16 }));
-+        assert_eq!(audio(&[0x18, 2, 0, 0, 1, 11]), None, "11 kHz is not a DAC rate here");
-+        let mut w = std::vec![0x18, 9, 0, 0, 2];
-+        w.extend(0x3800_1000u32.to_le_bytes());
-+        w.extend(640u32.to_le_bytes());
-+        assert_eq!(audio(&w), Some(AudioCmd::Write { ptr: 0x3800_1000, len: 640 }));
-+        w[9] = 1; // odd: half a sample
-+        assert_eq!(audio(&w), None);
-+        assert_eq!(audio(&[0x18, 1, 0, 0, 3]), Some(AudioCmd::Close));
-+        assert_eq!(audio(&[0x18, 2, 0, 0, 4, 100]), Some(AudioCmd::Volume { percent: 100 }));
-+        assert_eq!(audio(&[0x18, 2, 0, 0, 4, 101]), None);
-+        assert_eq!(audio(&[0x18, 1, 0, 0, 5]), Some(AudioCmd::State));
-+        assert_eq!(audio(&[0x18, 1, 0, 0, 6]), Some(AudioCmd::MicOpen));
-+        assert_eq!(audio(&[0x18, 1, 0, 0, 8]), Some(AudioCmd::MicClose));
-+        w[4] = 7;
-+        assert_eq!(audio(&w), Some(AudioCmd::MicRead { ptr: 0x3800_1000, len: 0x201 }));
-+        assert_eq!(audio(&[0x18, 1, 1, 0, 3]), None, "handle 0 only");
-+        assert_eq!(audio(&[0x18, 1, 0, 0, 3, 0x02, 0, 1, 0]), None, "alone in its batch");
-+        assert_eq!(validate(&[0x18, 1, 0, 0, 3], &Table::new(), 0), Err(Error::Malformed), "op 0x18 is not an LVGL record");
-+    }
-+
-+    #[test]
-+    fn audio_levels() {
-+        assert_eq!(audio_level(0, 16), 0);
-+        assert_eq!(audio_level(1, 16), 1, "never muted above 0 %");
-+        assert_eq!(audio_level(50, 16), 8);
-+        assert_eq!(audio_level(100, 16), 16);
-+        assert_eq!(audio_level(100, 0), 0);
-+    }
-+}
-+
-+#[cfg(test)]
+     }
+-    ((u32::from(percent.min(100)) * u32::from(max)).div_ceil(100)) as u8
+ }
+ 
+ #[cfg(test)]
+@@ -855,28 +891,12 @@ mod audio_tests {
+ }
+ 
+ #[cfg(test)]
+-mod file_tests {
+-    use super::*;
+-
 +mod status_tests {
-+    #[test]
+     #[test]
+-    fn file_records() {
+-        let mut r = std::vec![0x16, 0, 0, 0, 1, 3, b'a', b'_', b'1'];
+-        r.extend(4096u32.to_le_bytes());
+-        r.extend([0; 32]);
+-        assert_eq!(file(&r), Some(FileCmd::Read { name: b"a_1", skip: 4096 }));
+-        assert_eq!(file(&[0x16, 0, 0, 0, 3, 1, b't', 9, 9]), Some(FileCmd::Write { name: b"t", data: &[9, 9], append: true }));
+-        assert_eq!(file(&[0x16, 0, 0, 0, 4, 2, b'm', b'p']), Some(FileCmd::Delete { name: b"mp" }));
+-        let mut e = std::vec![0x16, 0, 0, 0, 5, 5];
+-        e.extend_from_slice(b"emoji");
+-        e.extend_from_slice(&16u32.to_le_bytes());
+-        assert_eq!(file(&e), Some(FileCmd::Emoji { skip: 16 }));
+-        e[6] = b'x';
+-        assert_eq!(file(&e), None);
+-        // no paths, no hidden names, no upper case, no empty names
+-        assert_eq!(file(&[0x16, 0, 0, 0, 4, 2, b'.', b'.']), None);
+-        assert_eq!(file(&[0x16, 0, 0, 0, 4, 3, b'a', b'/', b'b']), None);
+-        assert_eq!(file(&[0x16, 0, 0, 0, 4, 1, b'A']), None);
+-        assert_eq!(file(&[0x16, 0, 0, 0, 4, 0]), None);
 +    fn status_record() {
 +        assert_eq!(super::status_bar(&[0x1C, 1, 0, 0, 0]), Some(false));
 +        assert_eq!(super::status_bar(&[0x1C, 1, 0, 0, 1]), Some(true));
 +        assert_eq!(super::status_bar(&[0x1C, 1, 0, 0, 2]), None);
-+    }
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-diff --git a/fw/wp2-core/src/port.rs b/fw/wp2-core/src/port.rs
-index 19baa6e..64804da 100644
---- a/fw/wp2-core/src/port.rs
-+++ b/fw/wp2-core/src/port.rs
-@@ -73,6 +73,7 @@ mod target {
-     pub const READ: u8 = 1;
-     pub const WRITE: u8 = 2;
-     pub const CREATE: u8 = 0x10;
-+    pub const APPEND: u8 = 0x20;
-     const ENOTSUP: i32 = -134;
+     }
+ }
  
-     fn terminated(path: &[u8]) -> bool {
 diff --git a/fw/wp2-core/src/pwm.rs b/fw/wp2-core/src/pwm.rs
-index 10335db..b7e38b3 100644
+index ffe7333..b7e38b3 100644
 --- a/fw/wp2-core/src/pwm.rs
 +++ b/fw/wp2-core/src/pwm.rs
 @@ -1,4 +1,4 @@
@@ -272,10 +369,15 @@ index 10335db..b7e38b3 100644
  
  pub const STOCK_CLOCK: u32 = 0x303;
  const HOSC: u32 = 32_000_000;
-@@ -56,10 +56,78 @@ pub fn pulse(period: u16, duty_permille: u16) -> u16 {
+@@ -56,27 +56,78 @@ pub fn pulse(period: u16, duty_permille: u16) -> u16 {
      (u32::from(period) * u32::from(duty_permille.min(1000)) / 1000) as u16
  }
  
+-// Watch 3 Pro: a haptic driver chip behind the stock call (strength, effect), not a PWM motor. motor(duty, freq)
+-// keeps its rules (range, pause, the 2000 ms cap and lock); only what "on" means differs: the stock continuous
+-// effect at a strength scaled from the duty. freq_hz is range-checked as on the Watch Pro 2 and otherwise unused.
+-pub const HAPTIC_CONTINUOUS: u16 = 5;
+-pub const HAPTIC_STRONG: u16 = 0x7F;
 +/// Watch 3 Pro: the motor sits behind a haptic chip with fixed effects, not PWM. The app thread only records what it
 +/// wants; the UI tick asks `step` and makes the stock call, so an aborted app thread never dies inside the driver.
 +pub struct Haptic {
@@ -288,15 +390,22 @@ index 10335db..b7e38b3 100644
 +/// The stock strength table's two non-zero levels.
 +pub const HAPTIC_STRONG: u8 = 0x7F;
 +pub const HAPTIC_SOFT: u8 = 0x50;
-+
+ 
+-// 1..=1000 permille -> 1..=0x7F (the stock "strong" level), never 0: strength 0 is the stock "stop"
+-pub fn haptic_strength(duty_permille: u16) -> u16 {
+-    let duty = u32::from(duty_permille.min(1000));
+-    ((duty * u32::from(HAPTIC_STRONG) + 999) / 1000) as u16
 +pub fn haptic_strength(duty_permille: u16) -> u8 {
 +    match duty_permille {
 +        0 => 0,
 +        1..500 => HAPTIC_SOFT,
 +        _ => HAPTIC_STRONG,
 +    }
-+}
-+
+ }
+ 
+-// what the UI tick sends to the chip: Some(strength) when the wish differs from what was last sent
+-pub fn haptic_step(want: u16, sent: u16) -> Option<u16> {
+-    (want != sent).then_some(want)
 +impl Haptic {
 +    pub const fn new() -> Self {
 +        Haptic { want: AtomicU8::new(0), kick: AtomicU8::new(0), applied: AtomicU8::new(0) }
@@ -324,8 +433,8 @@ index 10335db..b7e38b3 100644
 +        self.kick.store(0, Ordering::Release);
 +        self.applied.swap(0, Ordering::AcqRel) != 0
 +    }
-+}
-+
+ }
+ 
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -351,25 +460,75 @@ index 10335db..b7e38b3 100644
      #[test]
      fn pwm_table() {
          assert_eq!(pwm_params(31), Some((0x303, 252)));
+@@ -120,27 +171,4 @@ mod tests {
+         mark_on(&since, 4000);
+         assert_eq!(since.load(Ordering::Relaxed), 4001);
+     }
+-
+-    #[test]
+-    fn haptic_strength_scale() {
+-        assert_eq!(haptic_strength(0), 0);
+-        assert_eq!(haptic_strength(1), 1); // any "on" reaches the chip as on
+-        assert_eq!(haptic_strength(500), 64);
+-        assert_eq!(haptic_strength(630), 81); // near the stock "standard" level 0x50
+-        assert_eq!(haptic_strength(1000), HAPTIC_STRONG);
+-        assert_eq!(haptic_strength(2000), HAPTIC_STRONG);
+-        for d in 1..=1000 {
+-            assert!((1..=HAPTIC_STRONG).contains(&haptic_strength(d)));
+-            assert!(haptic_strength(d) >= haptic_strength(d - 1));
+-        }
+-    }
+-
+-    #[test]
+-    fn haptic_step_sends_changes_only() {
+-        assert_eq!(haptic_step(0, 0), None);
+-        assert_eq!(haptic_step(0x7F, 0), Some(0x7F));
+-        assert_eq!(haptic_step(0x7F, 0x7F), None); // a repeated motor() call does not restart the effect
+-        assert_eq!(haptic_step(0x40, 0x7F), Some(0x40));
+-        assert_eq!(haptic_step(0, 0x7F), Some(0));
+-    }
+ }
 diff --git a/fw/wp2-loader/src/app.rs b/fw/wp2-loader/src/app.rs
-index ef87cf4..1403fcf 100644
+index d3a1f4c..1403fcf 100644
 --- a/fw/wp2-loader/src/app.rs
 +++ b/fw/wp2-loader/src/app.rs
-@@ -83,6 +83,10 @@ pub fn launch(slot: u8) -> Result<(), i32> {
+@@ -25,7 +25,6 @@ static mut THREAD_BUF: ThreadBuf = ThreadBuf([0; 0x118 + 0x2000]);
+ pub static QUEUE: Queue = Queue::new();
+ static EXITED: AtomicBool = AtomicBool::new(false);
+ static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+-static EVENT_PAUSED: AtomicBool = AtomicBool::new(false);
+ // view msg 8 (defocus) until msg 7 (focus)
+ pub static DEFOCUSED: AtomicBool = AtomicBool::new(false);
+ // the view is an app's page next to the face (lv_submit PAGE query, wp2-core lvcmd::page_query)
+@@ -59,7 +58,7 @@ static API: Api = Api {
+     own_back,
+ };
+ 
+-type Entry = unsafe extern "C" fn(*const Api) -> i32;
++type Entry = extern "C" fn(*const Api) -> i32;
+ type ThreadFn = extern "C" fn(u32, *const Api, u32);
+ 
+ pub fn running() -> bool {
+@@ -84,6 +83,8 @@ pub fn launch(slot: u8) -> Result<(), i32> {
      POLLED_AT.store(millis(), Ordering::Relaxed);
      motor::reset();
      QUEUE.clear();
 +    #[cfg(feature = "wp3")]
 +    crate::status::SHOWN.store(true, Ordering::Relaxed);
-+    // the slot's named files are this app's (another app's that were there go)
-+    crate::owner::adopt(slot, &h.name);
+     // the slot's named files are this app's (another app's that were there go)
+     crate::owner::adopt(slot, &h.name);
      svc::start(slot, h.abi_minor);
-     ui::canvas().fill_rect(0, 0, 466, 466, 0);
-     ui::PENDING.store(gfx::EMPTY, Ordering::Relaxed);
-@@ -116,6 +120,11 @@ pub fn stop_app() {
+@@ -115,26 +116,25 @@ pub fn stop_app() {
+     }
+     // abort first: the app thread cannot start the motor again
+     stock!(K_THREAD_ABORT, fn(*mut u8))(addr_of_mut!(THREAD_BUF) as *mut u8);
+-    crate::display::stop();
+     motor::off();
      hr::stop();
      gps::stop();
      media::stop();
+-    crate::audio::stop();
+-    crate::mic::stop();
 +    #[cfg(feature = "wp3")]
 +    {
 +        crate::audio::stop();
@@ -378,251 +537,173 @@ index ef87cf4..1403fcf 100644
      svc::stop();
      // LVGL keeps no object, callback or font of the app once its block is gone
      crate::storage::stop();
+     lv::teardown();
+-    #[cfg(not(feature = "wp3"))]
+-    crate::memory::stop();
+     crate::menu::lv::clear_app_icons();
+     let ram = stub_ram();
+     unsafe { heap::free(RES, ram.app_block as *mut u8) };
+     ram.app_block = 0;
+     ram.app_size = 0;
+     ram.running_slot = NONE;
+-    EVENT_PAUSED.store(false, Ordering::Relaxed);
+     motor::reset();
+ }
+ 
+@@ -146,35 +146,21 @@ fn overlay() -> bool {
+     DEFOCUSED.load(Ordering::Acquire) || popup_covers(flags, ids)
+ }
+ 
+-// Covering the app pauses its services. Screen sleep pauses direct drawing and keeps services running.
++// UI tick: a stock popup over a running app pauses it (PAUSE, app's motor off), its close resumes it (RESUME, redraw).
++// The AOD overlay is a stock msgbox too, but no pause: the app keeps running and measuring in AOD.
+ pub fn pause_tick() {
+     let paused = running() && overlay();
+-    if paused != motor::PAUSED.swap(paused, Ordering::AcqRel) {
+-        svc::set_paused(paused);
+-    }
+-    update_pause_events(paused);
+-}
+-
+-pub fn display_pause_changed() {
+-    update_pause_events(overlay());
+-}
+-
+-fn update_pause_events(paused: bool) {
+-    let event_paused = paused || (crate::display::active() && crate::display::suspended());
+-    if event_paused == EVENT_PAUSED.swap(event_paused, Ordering::AcqRel) {
++    if paused == motor::PAUSED.swap(paused, Ordering::AcqRel) {
+         return;
+     }
+-    if event_paused {
++    svc::set_paused(paused);
++    if paused {
+         // no motor::off() here: the popup may already buzz the motor itself (charge popup: 300 ms);
+         // the watchdog right after this cuts the motor only if the app left it on
+         QUEUE.clear();
+         QUEUE.push(Event { kind: PAUSE, ..Event::default() });
+     } else {
+-        let resume = Event { kind: RESUME, ..Event::default() };
+-        if !QUEUE.push(resume) && crate::display::active() {
+-            QUEUE.clear();
+-            QUEUE.push(resume);
+-        }
++        QUEUE.push(Event { kind: RESUME, ..Event::default() });
+         ui::invalidate();
+     }
+ }
+@@ -183,14 +169,9 @@ pub fn paused() -> bool {
+     motor::PAUSED.load(Ordering::Acquire)
+ }
+ 
+-pub fn event_paused() -> bool {
+-    EVENT_PAUSED.load(Ordering::Acquire)
+-}
+-
+ extern "C" fn app_thread(entry: u32, api: *const Api, _: u32) {
+     let entry: Entry = unsafe { core::mem::transmute(entry as usize) };
+-    // SAFETY: launch passes the loader's API to the loaded app's entry point.
+-    let code = unsafe { entry(api) };
++    let code = entry(api);
+     park(code)
+ }
+ 
+@@ -207,9 +188,6 @@ fn sleep(ms: u32) {
+ }
+ 
+ extern "C" fn fill_rect(x: i16, y: i16, w: u16, h: u16, c: u16) {
+-    if crate::display::active() {
+-        return;
+-    }
+     ui::canvas().fill_rect(x, y, w, h, c);
+     ui::mark(gfx::rect_box(x, y, w, h));
+ }
+@@ -225,7 +203,7 @@ pub fn blit(px: *const u16, x: i16, y: i16, w: u16, h: u16) -> i32 {
+ }
+ 
+ extern "C" fn draw_text(x: i16, y: i16, text: *const u8, len: usize, c: u16) {
+-    if text.is_null() || crate::display::active() {
++    if text.is_null() {
+         return;
+     }
+     let s = unsafe { core::slice::from_raw_parts(text, len.min(TEXT_MAX)) };
+@@ -235,9 +213,6 @@ extern "C" fn draw_text(x: i16, y: i16, text: *const u8, len: usize, c: u16) {
+ 
+ // publishes the dirty box (Release: after the pixels); paused, it stays pending and RESUME redraws everything
+ extern "C" fn present() {
+-    if crate::display::active() {
+-        return;
+-    }
+     ui::count_present();
+     if !paused() {
+         let b = ui::PENDING.swap(gfx::EMPTY, Ordering::Relaxed);
 diff --git a/fw/wp2-loader/src/audio.rs b/fw/wp2-loader/src/audio.rs
-new file mode 100644
-index 0000000..ecda62d
---- /dev/null
+index f019a21..ecda62d 100644
+--- a/fw/wp2-loader/src/audio.rs
 +++ b/fw/wp2-loader/src/audio.rs
-@@ -0,0 +1,237 @@
-+// The speaker for apps (docs/abi-1.4.md, "Audio"): 16-bit mono PCM through the stock audio_track, as the factory
-+// speaker test plays it (wp2_core::stock, AUDIO_TRACK_*).
-+//
-+// Safety model. Every stock audio call runs on the UI thread (the UI tick): the app thread only copies samples into
-+// RING, so a force stop or crash, which aborts the app thread wherever it is, can never leave a stock audio lock
-+// held. The track exists only while an app wants it, runs in the foreground and is not paused: a call, an alarm or a
-+// notification pauses the app and the track is destroyed before the stock needs the speaker; exit, crash and force
-+// stop destroy it (`stop`). While the track lives the loader holds the wake lock: the UI tick, which feeds the
-+// track, does not run while the panel is dark.
-+//
-+// RING comes from the RES heap at the app's first OPEN and goes back in `stop` (the app ended: its thread is gone and
-+// the UI thread, the only reader, is the caller), so the loader's 64 KiB block doesn't carry 6 KiB for apps that
-+// never play.
-+use core::ptr::{addr_of_mut, null_mut};
-+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+@@ -13,15 +13,15 @@
+ // never play.
+ use core::ptr::{addr_of_mut, null_mut};
+ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+-use crate::plat::heap::{self, RES};
+-use wp2_core::layout::stub_ram;
 +use crate::plat::stub_ram;
-+use wp2_core::lvcmd::{audio_level, AudioCmd};
+ use wp2_core::lvcmd::{audio_level, AudioCmd};
+-use wp2_core::stock::*;
 +use crate::plat::stock::*;
-+
-+const E_ARG: i32 = -22;
-+const E_NOMEM: i32 = -12;
-+const E_NOTCONN: i32 = -107;
+ 
+ const E_ARG: i32 = -22;
+ const E_NOMEM: i32 = -12;
+ const E_NOTCONN: i32 = -107;
+-const WAKE_ID: u32 = 0xF1;
 +// a free wake-lock id next to the menu view's 0x147 (below the 0x150 bound)
 +const WAKE_ID: u32 = 0x148;
-+const VOLUME_UNSET: u8 = 0xFF;
-+const MAX_LEVEL_DEFAULT: u8 = 16;
-+
-+/// 6 KiB: 190 ms at 16 kHz on top of the track's own 2 KiB; the UI tick runs every 10 ms.
-+const RING_SIZE: usize = 6 * 1024;
-+static RING: AtomicPtr<[u8; RING_SIZE]> = AtomicPtr::new(null_mut());
-+// free-running byte counts: HEAD written by the app thread, TAIL by the UI thread
-+static HEAD: AtomicU32 = AtomicU32::new(0);
-+static TAIL: AtomicU32 = AtomicU32::new(0);
-+
-+// the app's wish: rate in kHz (0 = closed) and a generation bumped on every OPEN, so a failed create is tried
-+// again only when the app asks again
-+static WANT_KHZ: AtomicU8 = AtomicU8::new(0);
-+static WANT_GEN: AtomicU32 = AtomicU32::new(0);
-+static VOLUME: AtomicU8 = AtomicU8::new(VOLUME_UNSET);
-+static VOLUME_DIRTY: AtomicBool = AtomicBool::new(false);
-+// 0, or the error of the last create (STATE answers it)
-+static ERROR: AtomicI32 = AtomicI32::new(0);
-+
-+// UI thread only
-+struct Track {
-+    handle: u32,
-+    stream: u32,
-+    khz: u8,
-+    want: u32,
-+    tried: u32,
-+}
-+static mut TRACK: Track = Track { handle: 0, stream: 0, khz: 0, want: 0, tried: 0 };
-+
-+fn track() -> &'static mut Track {
-+    unsafe { &mut *addr_of_mut!(TRACK) }
-+}
-+
-+/// The ring, once an OPEN got it from the heap.
-+fn ring() -> Option<&'static mut [u8; RING_SIZE]> {
-+    unsafe { RING.load(Ordering::Acquire).as_mut() }
-+}
-+
-+// app thread (OPEN): the ring from the heap, unless the app has it already
-+fn take_ring() -> bool {
-+    if ring().is_some() {
-+        return true;
-+    }
+ const VOLUME_UNSET: u8 = 0xFF;
+ const MAX_LEVEL_DEFAULT: u8 = 16;
+ 
+@@ -65,13 +65,13 @@ fn take_ring() -> bool {
+     if ring().is_some() {
+         return true;
+     }
+-    let p = heap::alloc(RES, RING_SIZE as u32, 4);
 +    let p = crate::plat::heap::alloc(crate::plat::heap::RES, RING_SIZE as u32, 4);
-+    RING.store(p.cast(), Ordering::Release);
-+    !p.is_null()
-+}
-+
-+// app thread (lv_submit). `p`..`p + len` checked against the app block here.
+     RING.store(p.cast(), Ordering::Release);
+     !p.is_null()
+ }
+ 
+ // app thread (lv_submit). `p`..`p + len` checked against the app block here.
+-pub fn request(cmd: AudioCmd) -> i32 { #[cfg(feature = "wp3")] return -22; // not ported to the Watch 3 Pro
 +pub fn request(cmd: AudioCmd) -> i32 {
-+    match cmd {
-+        AudioCmd::Open { rate_khz } => {
-+            // no room for the ring: as a track that could not be made (STATE and WRITE answer -12)
-+            ERROR.store(if take_ring() { 0 } else { E_NOMEM }, Ordering::Relaxed);
-+            WANT_KHZ.store(rate_khz, Ordering::Release);
-+            WANT_GEN.fetch_add(1, Ordering::AcqRel);
-+            0
-+        }
-+        AudioCmd::Close => {
-+            WANT_KHZ.store(0, Ordering::Release);
-+            0
-+        }
-+        AudioCmd::Volume { percent } => {
-+            VOLUME.store(percent, Ordering::Relaxed);
-+            VOLUME_DIRTY.store(true, Ordering::Release);
-+            0
-+        }
-+        AudioCmd::State => {
-+            let e = ERROR.load(Ordering::Relaxed);
-+            if e != 0 { e } else { HEAD.load(Ordering::Acquire).wrapping_sub(TAIL.load(Ordering::Acquire)) as i32 }
-+        }
-+        AudioCmd::Write { ptr, len } => write(ptr, len),
-+        AudioCmd::MicOpen | AudioCmd::MicRead { .. } | AudioCmd::MicClose => crate::mic::request(cmd),
-+    }
-+}
-+
-+fn write(ptr: u32, len: u32) -> i32 {
-+    if WANT_KHZ.load(Ordering::Acquire) == 0 {
-+        return E_NOTCONN;
-+    }
-+    let e = ERROR.load(Ordering::Relaxed);
-+    if e != 0 {
-+        return e;
-+    }
-+    let Some(r) = ring() else { return E_NOMEM };
-+    let ram = stub_ram();
-+    let (block, size) = (ram.app_block, ram.app_size);
-+    // no ptr + len: it could wrap
-+    if ptr < block || ptr - block > size || len > size - (ptr - block) {
-+        return E_ARG;
-+    }
-+    let head = HEAD.load(Ordering::Relaxed);
-+    let free = RING_SIZE as u32 - head.wrapping_sub(TAIL.load(Ordering::Acquire));
-+    let n = len.min(free) & !1;
-+    let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, n as usize) };
-+    let at = head as usize % RING_SIZE;
-+    let first = (n as usize).min(RING_SIZE - at);
-+    r[at..at + first].copy_from_slice(&src[..first]);
-+    r[..n as usize - first].copy_from_slice(&src[first..]);
-+    HEAD.store(head.wrapping_add(n), Ordering::Release);
-+    n as i32
-+}
-+
-+fn max_level() -> u8 {
-+    let cfg = unsafe { (AUDIO_CFG as *const u32).read_volatile() };
-+    if cfg == 0 { MAX_LEVEL_DEFAULT } else { unsafe { ((cfg + 2) as *const u8).read_volatile() } }
-+}
-+
-+fn open(t: &mut Track, khz: u8, want: u32) {
-+    t.tried = want;
-+    // (stream_type, rate_khz, format 16-bit, mode mono, no outer stream, no event callback, no user data)
-+    let h = stock!(AUDIO_TRACK_CREATE, fn(u32, u32, u32, u32, u32, u32, u32) -> u32)(AUDIO_STREAM_TYPE, khz.into(), 1, 1, 0, 0, 0);
-+    if h == 0 {
-+        ERROR.store(E_NOMEM, Ordering::Relaxed);
-+        return;
-+    }
-+    let stream = stock!(AUDIO_TRACK_GET_STREAM, fn(u32) -> u32)(h);
-+    if stream == 0 {
-+        stock!(AUDIO_TRACK_DESTROY, fn(u32) -> i32)(h);
-+        ERROR.store(E_NOMEM, Ordering::Relaxed);
-+        return;
-+    }
-+    stock!(AUDIO_TRACK_START, fn(u32) -> i32)(h);
-+    stock!(WAKE_LOCK, fn(u32))(WAKE_ID);
-+    (t.handle, t.stream, t.khz, t.want) = (h, stream, khz, want);
-+    VOLUME_DIRTY.store(VOLUME.load(Ordering::Relaxed) != VOLUME_UNSET, Ordering::Release);
-+}
-+
-+fn close(t: &mut Track) {
-+    if t.handle != 0 {
-+        stock!(AUDIO_TRACK_STOP, fn(u32) -> i32)(t.handle);
-+        stock!(AUDIO_TRACK_DESTROY, fn(u32) -> i32)(t.handle);
-+        stock!(WAKE_UNLOCK, fn(u32))(WAKE_ID);
-+        (t.handle, t.stream, t.khz) = (0, 0, 0);
-+    }
-+}
-+
-+// what is queued is dropped: after a pause or a close it would play late
-+fn drop_queued() {
-+    TAIL.store(HEAD.load(Ordering::Acquire), Ordering::Release);
-+}
-+
-+// UI tick
+     match cmd {
+         AudioCmd::Open { rate_khz } => {
+             // no room for the ring: as a track that could not be made (STATE and WRITE answer -12)
+@@ -165,7 +165,7 @@ fn drop_queued() {
+ }
+ 
+ // UI tick
+-pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
 +pub fn tick(running: bool, paused: bool) {
-+    let t = track();
-+    let khz = WANT_KHZ.load(Ordering::Acquire);
-+    let want = WANT_GEN.load(Ordering::Acquire);
-+    if !running || paused || khz == 0 {
-+        close(t);
-+        drop_queued();
-+        return;
-+    }
-+    if t.handle != 0 && t.khz != khz {
-+        close(t); // a new rate: a new track
-+    }
-+    if t.handle == 0 {
-+        if ERROR.load(Ordering::Relaxed) == E_NOMEM && ring().is_none() {
-+            return; // no ring: no track either
-+        }
-+        if t.tried == want && ERROR.load(Ordering::Relaxed) != 0 {
-+            return; // failed for this OPEN: not again every tick
-+        }
-+        open(t, khz, want);
-+        if t.handle == 0 {
-+            return;
-+        }
-+    }
-+    if VOLUME_DIRTY.swap(false, Ordering::AcqRel) {
-+        let level = audio_level(VOLUME.load(Ordering::Relaxed), max_level());
-+        stock!(AUDIO_TRACK_SET_VOLUME, fn(u32, u32) -> i32)(t.handle, level.into());
-+    }
-+    feed(t);
-+}
-+
-+fn feed(t: &Track) {
-+    let space = stock!(STREAM_GET_SPACE, fn(u32) -> i32)(t.stream);
-+    if space <= 0 {
-+        return;
-+    }
-+    let tail = TAIL.load(Ordering::Relaxed);
-+    let queued = HEAD.load(Ordering::Acquire).wrapping_sub(tail);
-+    let mut n = (queued.min(space as u32) & !1) as usize;
-+    let mut at = tail as usize % RING_SIZE;
-+    let Some(r) = ring() else { return };
-+    while n > 0 {
-+        let chunk = n.min(RING_SIZE - at);
-+        let wrote = stock!(AUDIO_TRACK_WRITE, fn(u32, *const u8, u32) -> i32)(t.handle, r[at..].as_ptr(), chunk as u32);
-+        if wrote <= 0 {
-+            break;
-+        }
-+        TAIL.fetch_add(wrote as u32, Ordering::AcqRel);
-+        if wrote as usize != chunk {
-+            break;
-+        }
-+        n -= chunk;
-+        at = (at + chunk) % RING_SIZE;
-+    }
-+}
-+
-+// UI thread, app thread aborted
+     let t = track();
+     let khz = WANT_KHZ.load(Ordering::Acquire);
+     let want = WANT_GEN.load(Ordering::Acquire);
+@@ -222,7 +222,7 @@ fn feed(t: &Track) {
+ }
+ 
+ // UI thread, app thread aborted
+-pub fn stop() { #[cfg(feature = "wp3")] return;
 +pub fn stop() {
-+    WANT_KHZ.store(0, Ordering::Release);
-+    VOLUME.store(VOLUME_UNSET, Ordering::Relaxed);
-+    VOLUME_DIRTY.store(false, Ordering::Relaxed);
-+    ERROR.store(0, Ordering::Relaxed);
-+    close(track());
-+    track().tried = 0;
-+    HEAD.store(0, Ordering::Release);
-+    TAIL.store(0, Ordering::Release);
-+    // the app is gone: its ring back to the heap
-+    let p = RING.swap(null_mut(), Ordering::AcqRel);
+     WANT_KHZ.store(0, Ordering::Release);
+     VOLUME.store(VOLUME_UNSET, Ordering::Relaxed);
+     VOLUME_DIRTY.store(false, Ordering::Relaxed);
+@@ -233,5 +233,5 @@ pub fn stop() { #[cfg(feature = "wp3")] return;
+     TAIL.store(0, Ordering::Release);
+     // the app is gone: its ring back to the heap
+     let p = RING.swap(null_mut(), Ordering::AcqRel);
+-    unsafe { heap::free(RES, p.cast()) };
 +    unsafe { crate::plat::heap::free(crate::plat::heap::RES, p.cast()) };
-+}
+ }
 diff --git a/fw/wp2-loader/src/gps.rs b/fw/wp2-loader/src/gps.rs
-index bfd0a92..9bbdf93 100644
+index 126b8ec..9bbdf93 100644
 --- a/fw/wp2-loader/src/gps.rs
 +++ b/fw/wp2-loader/src/gps.rs
 @@ -18,7 +18,7 @@ static EMIT_AT: AtomicU32 = AtomicU32::new(0);
@@ -634,16 +715,18 @@ index bfd0a92..9bbdf93 100644
      WANT.store(on, Ordering::Release);
      0
  }
-@@ -32,7 +32,7 @@ fn stock_on() -> bool {
+@@ -32,9 +32,7 @@ fn stock_on() -> bool {
  }
  
  // UI thread
 -pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
+-    // off on a pause too: a stock workout started from a popup sees mode 1 and only reads, and the app's end must not
+-    // then write 0 under it
 +pub fn tick(running: bool, paused: bool) {
      let want = WANT.load(Ordering::Acquire) && running && !paused;
      let s = unsafe { (*addr_of_mut!(HOLD)).tick(millis(), want, stock_on()) };
      if s.start {
-@@ -69,7 +69,7 @@ fn read() -> [u8; FIX_LEN] {
+@@ -71,7 +69,7 @@ fn read() -> [u8; FIX_LEN] {
  }
  
  // app thread (lv_submit, GPS_FIX record in the app block): overwrites the payload with the latest fix
@@ -652,7 +735,7 @@ index bfd0a92..9bbdf93 100644
      if !ON.load(Ordering::Acquire) {
          return E_PERM;
      }
-@@ -79,7 +79,7 @@ pub fn fix(out: *mut u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_
+@@ -81,7 +79,7 @@ pub fn fix(out: *mut u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_
  }
  
  // app thread (next_event): a GPS event every EMIT_MS while the app holds it, lit or dark
@@ -661,21 +744,24 @@ index bfd0a92..9bbdf93 100644
      let now = millis();
      if !ON.load(Ordering::Acquire) || now.wrapping_sub(EMIT_AT.load(Ordering::Relaxed)) < gps::EMIT_MS {
          return None;
-@@ -88,8 +88,19 @@ pub fn due() -> Option<Event> { #[cfg(feature = "wp3")] return None;
+@@ -90,17 +88,19 @@ pub fn due() -> Option<Event> { #[cfg(feature = "wp3")] return None;
      Some(gps::event(&read()))
  }
  
+-/// UI thread: the status bar's bars while the app holds the GPS (0 looking, 1-3), None when it doesn't.
 +/// UI thread: the status bar's bars while the app holds the GPS (0 looking, 1-3), None when it doesn't. Only the two
 +/// cells it needs: `read()`'s float conversions are too much for the stock UI task's stack.
 +#[cfg(feature = "wp3")]
-+pub fn level() -> Option<u8> {
-+    if !ON.load(Ordering::Acquire) {
-+        return None;
-+    }
+ pub fn level() -> Option<u8> {
+     if !ON.load(Ordering::Acquire) {
+         return None;
+     }
+-    let f = read();
+-    Some(crate::status::bars(f[16], f[17]))
 +    let cell = |o: usize| unsafe { ((GPS_INFO as usize + o) as *const u32).read_volatile() }.min(255) as u8;
 +    Some(gps::bars(cell(0x4C), cell(0x50)))
-+}
-+
+ }
+ 
  // UI thread, app thread aborted
 -pub fn stop() { #[cfg(feature = "wp3")] return;
 +pub fn stop() {
@@ -683,10 +769,58 @@ index bfd0a92..9bbdf93 100644
      tick(false, false);
  }
 diff --git a/fw/wp2-loader/src/lv.rs b/fw/wp2-loader/src/lv.rs
-index 75a4a26..b1dcea2 100644
+index 111e465..b1dcea2 100644
 --- a/fw/wp2-loader/src/lv.rs
 +++ b/fw/wp2-loader/src/lv.rs
-@@ -164,6 +164,16 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
+@@ -48,7 +48,6 @@ const FONT_NAMES: [&[u8; 3]; lvcmd::FONT_FILES as usize] = [
+ const IDLE: u8 = 0;
+ const PENDING: u8 = 1;
+ const DONE: u8 = 2;
+-const RUNNING: u8 = 3;
+ static STATE: AtomicU8 = AtomicU8::new(IDLE);
+ static REQ_PTR: AtomicU32 = AtomicU32::new(0);
+ static REQ_LEN: AtomicU32 = AtomicU32::new(0);
+@@ -137,37 +136,12 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
+         return E_ARG;
+     }
+     let sl = unsafe { core::slice::from_raw_parts(buf, len) };
+-    if let Some(cmd) = crate::display::command(sl) {
+-        if cmd != crate::display::Command::Open {
+-            return crate::display::app_call(cmd, p as u32);
+-        }
+-        return match crate::display::can_open() {
+-            Ok(()) => submit_ui(p, len, true),
+-            Err(code) => code,
+-        };
+-    }
+-    if sl.first() == Some(&wp2_core::memory::OP) {
+-        #[cfg(feature = "wp3")]
+-        return -95;
+-        #[cfg(not(feature = "wp3"))]
+-        return match wp2_core::memory::request(sl) {
+-            Some(command) => crate::memory::execute(command, p as u32),
+-            None => -22,
+-        };
+-    }
+     // BLIT (docs/bitmap-assets.md): the pixels named by the record must be in the app block as well, like the
+-    // record itself, or in the app's memory arena (the copy is synchronous). Handled on the app thread before LVGL
+-    // so a canvas app can draw without a root.
++    // record itself. Handled on the app thread before LVGL so a canvas app can draw without a root.
+     if let Some((px, x, y, w, h)) = lvcmd::blit(sl) {
+-        if crate::display::active() {
+-            return -16;
+-        }
+         let at = px as usize;
+         let bytes = w as usize * h as usize * 2;
+-        let in_block = at >= block && at - block <= size && bytes <= size - (at - block);
+-        #[cfg(not(feature = "wp3"))]
+-        let in_block = in_block || crate::memory::holds(at, bytes);
+-        if !in_block {
++        if at < block || at - block > size || bytes > size - (at - block) {
+             return E_ARG;
+         }
+         return crate::app::blit(px as *const u16, x, y, w, h);
+@@ -190,6 +164,16 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
      if lvcmd::page_query(unsafe { core::slice::from_raw_parts(buf, len) }) {
          return crate::app::ON_PAGE.load(Ordering::Acquire) as i32;
      }
@@ -703,29 +837,89 @@ index 75a4a26..b1dcea2 100644
      if let Some(rec) = lvcmd::widget(unsafe { core::slice::from_raw_parts(buf, len) }) {
          // a v2 record the running stub cannot draw (or a malformed one): -22, so the app falls back to v1
          if !wp2_core::widget::accepts(rec, crate::plat::stub_ram().version()) {
-@@ -171,6 +181,11 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
-         }
+@@ -198,6 +182,7 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
          return crate::svc::save_widget(rec);
      }
-+    // AUDIO needs no LVGL either; its stock calls run on the UI tick (audio.rs)
+     // AUDIO needs no LVGL either; its stock calls run on the UI tick (audio.rs)
 +    #[cfg(feature = "wp3")]
-+    if let Some(cmd) = lvcmd::audio(unsafe { core::slice::from_raw_parts(buf, len) }) {
-+        return crate::audio::request(cmd);
-+    }
-     if let Some(cmd) = lvcmd::media_key(unsafe { core::slice::from_raw_parts(buf, len) }) {
-         return crate::media::key(cmd);
+     if let Some(cmd) = lvcmd::audio(unsafe { core::slice::from_raw_parts(buf, len) }) {
+         return crate::audio::request(cmd);
      }
-@@ -245,6 +260,9 @@ fn make_root() {
+@@ -211,21 +196,10 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
+         crate::media::bind(on, title, artist);
+         return 0;
      }
+-    submit_ui(p, len, false)
+-}
+-
+-fn submit_ui(p: usize, len: usize, display_open: bool) -> i32 {
+     REQ_PTR.store(p as u32, Ordering::Relaxed);
+     REQ_LEN.store(len as u32, Ordering::Relaxed);
+     STATE.store(PENDING, Ordering::Release);
+     while STATE.load(Ordering::Acquire) != DONE {
+-        // Suspend can stop the UI timer before it claims this request.
+-        if display_open
+-            && let Err(code) = crate::display::can_open()
+-            && STATE.compare_exchange(PENDING, IDLE, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+-        {
+-            return code;
+-        }
+         stock!(OS_SLEEP, fn(u32))(5);
+     }
+     let r = RESULT.load(Ordering::Relaxed);
+@@ -235,20 +209,16 @@ fn submit_ui(p: usize, len: usize, display_open: bool) -> i32 {
+ 
+ /// UI tick: runs a pending batch. The app thread is blocked in `submit`, so the buffer holds still.
+ pub fn tick() {
+-    if STATE.compare_exchange(PENDING, RUNNING, Ordering::Acquire, Ordering::Relaxed).is_err() {
++    if STATE.load(Ordering::Acquire) != PENDING {
+         return;
+     }
+-    let p = REQ_PTR.load(Ordering::Relaxed);
+-    let buf = unsafe { core::slice::from_raw_parts(p as *const u8, REQ_LEN.load(Ordering::Relaxed) as usize) };
++    let buf = unsafe {
++        core::slice::from_raw_parts(REQ_PTR.load(Ordering::Relaxed) as *const u8, REQ_LEN.load(Ordering::Relaxed) as usize)
++    };
+     // Storage runs on ui_service too: forced app stop cannot abort a filesystem operation midway.
+-    let result = if crate::display::command(buf) == Some(crate::display::Command::Open) {
+-        crate::display::open(p)
+-    } else if wp2_core::storage::request(buf).is_some() {
++    let result = if wp2_core::storage::request(buf).is_some() {
+         // the request lies in the app block (checked in submit): its response space is the app's to overwrite
+         crate::storage::execute(unsafe { core::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) })
+-    } else if let Some(cmd) = lvcmd::file(buf) {
+-        // FILE as well; a read lands in the record (in the app block, checked in submit)
+-        crate::svc::file(cmd, (buf.as_ptr() as *mut u8, buf.len()))
+     } else {
+         run(buf)
+     };
+@@ -257,9 +227,6 @@ pub fn tick() {
+ }
+ 
+ fn run(buf: &[u8]) -> i32 {
+-    if crate::display::active() {
+-        return -16;
+-    }
+     if root().is_null() {
+         st().table.reset();
+     }
+@@ -277,7 +244,6 @@ fn run(buf: &[u8]) -> i32 {
+         }
+         lvcmd::apply(&mut st().table, &r);
+     }
+-    crate::status::raise(root());
+     0
+ }
+ 
+@@ -295,6 +261,7 @@ fn make_root() {
      st().objs[0] = root;
      st().events[0] = KNOB_CB;
-+    // the status bar on the root now: the image hides
+     // the status bar on the root now: the image hides
 +    #[cfg(feature = "wp3")]
-+    crate::status::attach(root);
+     crate::status::attach(root);
      // the image hides, the root takes the knob
      ui::show(true);
- }
-@@ -548,6 +566,9 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
+@@ -599,6 +566,9 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
      }
      let mut path = *b"/NAND:A/fontXXX.font\0";
      path[12..15].copy_from_slice(FONT_NAMES[font]);
@@ -735,27 +929,36 @@ index 75a4a26..b1dcea2 100644
      if stock!(LVGL_BITMAP_FONT_OPEN, fn(*mut u32, *const u8) -> i32)(f, path.as_ptr()) != 0 {
          s.fonts[slot] = unsafe { (LV_FONT_DEFAULT as *const [u32; 8]).read() };
          return Err(E_FONT);
-@@ -661,6 +682,9 @@ pub fn teardown() {
-     s.focus = 0; // before the delete, as in DEL
+@@ -713,12 +683,12 @@ pub fn teardown() {
      crate::music::close();
      if !s.objs[0].is_null() {
-+        // the status bar back on the image first, then the root with all of the app's objects
+         // the status bar back on the image first, then the root with all of the app's objects
 +        #[cfg(feature = "wp3")]
-+        crate::status::attach(ui::image());
+         crate::status::attach(ui::image());
          // children first, scroll bars after their targets (created later)
          stock!(LV_OBJ_DEL, fn(Obj))(s.objs[0]);
      }
+     crate::music::free();
+-    crate::media::release();
+     for slot in 0..MAX_FONTS as usize {
+         if s.fonts_open >> slot & 1 != 0 {
+             stock!(LVGL_BITMAP_FONT_CLOSE, fn(*mut u32))(s.fonts[slot].as_mut_ptr());
 diff --git a/fw/wp2-loader/src/main.rs b/fw/wp2-loader/src/main.rs
-index 9835914..e3be211 100644
+index e763b39..e3be211 100644
 --- a/fw/wp2-loader/src/main.rs
 +++ b/fw/wp2-loader/src/main.rs
-@@ -9,6 +9,13 @@ macro_rules! stock {
+@@ -9,12 +9,13 @@ macro_rules! stock {
  
  #[cfg(target_os = "none")]
  mod app;
+-#[cfg(target_os = "none")]
+-mod display;
+-#[cfg(target_os = "none")]
+-mod mic;
+-#[cfg(target_os = "none")]
 +// speaker and mic: Watch 3 Pro only here (the WP2 loader has no room left for them)
 +#[cfg(all(target_os = "none", feature = "wp3"))]
-+mod audio;
+ mod audio;
 +#[cfg(all(target_os = "none", feature = "wp3"))]
 +mod mic;
 +#[cfg(all(target_os = "none", feature = "wp3"))]
@@ -763,19 +966,97 @@ index 9835914..e3be211 100644
  #[cfg(target_os = "none")]
  mod gps;
  #[cfg(target_os = "none")]
-@@ -21,6 +28,8 @@ mod media;
+@@ -23,23 +24,19 @@ mod hr;
+ mod lv;
+ #[cfg(target_os = "none")]
+ mod media;
+-#[cfg(all(target_os = "none", not(feature = "wp3")))]
+-mod memory;
+ #[cfg(target_os = "none")]
  mod music;
  mod menu;
  #[cfg(target_os = "none")]
-+mod owner;
-+#[cfg(target_os = "none")]
- mod motor; #[cfg(target_os = "none")] mod plat;
+-mod motor; #[cfg(target_os = "none")] mod plat;
+-#[cfg(target_os = "none")]
+ mod owner;
  #[cfg(target_os = "none")]
++mod motor; #[cfg(target_os = "none")] mod plat;
++#[cfg(target_os = "none")]
  mod storage;
-@@ -349,6 +358,12 @@ mod view {
+ #[cfg(target_os = "none")]
+ mod svc;
+ #[cfg(target_os = "none")]
+ mod ui;
+-#[cfg(target_os = "none")]
+-mod status;
+ 
+ #[cfg(target_os = "none")]
+ mod view {
+@@ -113,8 +110,6 @@ mod view {
+             PRELOAD => ui::preload(view_id),
+             LAYOUT => {
+                 let scr = ui::layout(data, input_cb, tick);
+-                #[cfg(not(feature = "wp3"))]
+-                crate::display::set_view(view_id);
+                 let m = st();
+                 m.scr = scr;
+                 m.entries = menu::scan();
+@@ -131,11 +126,6 @@ mod view {
+                 let m = st();
+                 // a DEFOCUS after our SUSPEND is the AOD overlay, not a view over the app: no pause
+                 app::DEFOCUSED.store(msg == DEFOCUS && !m.asleep, Ordering::Release);
+-                // the panel is on once the view is focused: a WAKE that went to another view (or never came) must not
+-                // keep direct drawing paused. m.asleep stays: the key that woke the panel is still eaten.
+-                if msg == FOCUS && crate::display::suspended() {
+-                    crate::display::set_suspended(false);
+-                }
+                 // an app that ended on its page starts again when the page comes back
+                 if let (FOCUS, Some(slot), false) = (msg, m.page, app::running()) {
+                     launch_page(m, slot);
+@@ -145,7 +135,6 @@ mod view {
+             SUSPEND | WAKE => {
+                 let m = st();
+                 m.asleep = msg == SUSPEND;
+-                crate::display::set_suspended(m.asleep);
+                 m.woke_at = if msg == WAKE { app::millis() | 1 } else { 0 };
+                 0
+             }
+@@ -153,14 +142,8 @@ mod view {
+                 key(data);
+                 0
+             }
+-            #[cfg(not(feature = "wp3"))]
+-            crate::display::FRAME_READY_MSG => {
+-                crate::display::on_frame_message();
+-                0
+-            }
+             DELETE => {
+                 app::stop_app();
+-                crate::display::set_suspended(false);
+                 hold_face(false);
+                 menu::lv::delete();
+                 ui::delete();
+@@ -202,7 +185,6 @@ mod view {
+         }
+         if m.asleep || (m.woke_at != 0 && app::millis().wrapping_sub(m.woke_at) < WAKE_KEY_MS) {
+             m.asleep = false; // one key at most: a WAKE that never comes must not eat the button for good
+-            crate::display::set_suspended(false);
+             unsafe { *(data as *mut u8).add(4) = 1 };
+             return;
+         }
+@@ -371,15 +353,17 @@ mod view {
+         crate::lv::tick();
+         let m = st();
+         app::pause_tick();
+-        crate::display::tick();
+         motor::watchdog();
+         svc::tick(app::running(), app::paused());
          crate::hr::tick(app::running(), app::paused());
          crate::gps::tick(app::running(), app::paused());
+-        crate::status::tick();
          crate::media::tick(app::running(), app::paused());
+-        crate::audio::tick(app::running(), app::paused());
+-        crate::mic::tick(app::running(), app::paused());
 +        #[cfg(feature = "wp3")]
 +        {
 +            crate::audio::tick(app::running(), app::paused());
@@ -786,10 +1067,62 @@ index 9835914..e3be211 100644
          hold_face(app::running() && m.page.is_none());
          if app::running() {
 diff --git a/fw/wp2-loader/src/media.rs b/fw/wp2-loader/src/media.rs
-index 7a38912..89a3718 100644
+index c09f420..89a3718 100644
 --- a/fw/wp2-loader/src/media.rs
 +++ b/fw/wp2-loader/src/media.rs
-@@ -59,7 +59,7 @@ pub fn send(cmd: u8) {
+@@ -9,7 +9,6 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
+ use wp2_core::events::{Event, MEDIA};
+ use wp2_core::lvcmd;
+ use crate::plat::stock::*;
+-use crate::plat::heap::{self, RES};
+ 
+ const E_NODEV: i32 = -19;
+ const POLL_MS: u32 = 1000;
+@@ -29,23 +28,14 @@ struct State {
+     info: [u8; 0x82],
+ }
+ static mut STATE: State = State { polled_at: 0, last: None, info: [0; 0x82] };
+-// the getter's out buffer: the stock reads into 504 B for every property. From the RES heap at the first read while
+-// an app uses music, back in `stop` (the app ended), so the loader's 64 KiB block doesn't carry it.
+-static mut OUT: *mut [u32; 128] = core::ptr::null_mut();
+-// what a read answers when the heap had no room: nothing playing, no link
+-static NONE: [u32; 1] = [0];
++// the getter's out buffer: the stock reads into 504 B for every property
++static mut OUT: [u32; 128] = [0; 128];
+ 
+-/// The property's words; when the heap has no room, only word 0 (0) is meaningful.
+-pub fn get(prop: u32) -> &'static [u32] {
+-    unsafe {
+-        if OUT.is_null() {
+-            OUT = heap::alloc(RES, 512, 4).cast();
+-        }
+-        let Some(out) = OUT.as_mut() else { return &NONE };
+-        out[0] = 0;
+-        stock!(UX2SYS_GET, fn(u32, *mut u32))(prop, out.as_mut_ptr());
+-        out
+-    }
++pub fn get(prop: u32) -> &'static [u32; 128] {
++    let out = unsafe { &mut *addr_of_mut!(OUT) };
++    out[0] = 0;
++    stock!(UX2SYS_GET, fn(u32, *mut u32))(prop, out.as_mut_ptr());
++    out
+ }
+ 
+ /// UI thread: the phone link and its media are up.
+@@ -60,11 +50,7 @@ pub fn playing() -> bool {
+ 
+ /// UI thread: ux2sys 0x4F (title, artist; `lvcmd::media_info`).
+ pub fn info() -> &'static [u8; 0x82] {
+-    let w = get(PROP_MEDIA_INFO);
+-    if w.len() * 4 < 0x82 {
+-        return unsafe { &*addr_of_mut!(STATE.info) };
+-    }
+-    unsafe { &*(w.as_ptr() as *const [u8; 0x82]) }
++    unsafe { &*(get(PROP_MEDIA_INFO).as_ptr() as *const [u8; 0x82]) }
+ }
+ 
+ /// UI thread: sends a media key (the caller checked `available`).
+@@ -73,7 +59,7 @@ pub fn send(cmd: u8) {
  }
  
  // app thread (lv_submit): 0, or -19 without a phone link or phone media
@@ -798,7 +1131,7 @@ index 7a38912..89a3718 100644
      RESULT.store(WAITING, Ordering::Relaxed);
      CMD.store(cmd, Ordering::Release);
      loop {
-@@ -72,7 +72,7 @@ pub fn key(cmd: u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV
+@@ -86,7 +72,7 @@ pub fn key(cmd: u8) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV
  }
  
  // app thread (lv_submit), labels checked
@@ -807,7 +1140,7 @@ index 7a38912..89a3718 100644
      LABELS.store(u32::from(title) << 16 | u32::from(artist), Ordering::Relaxed);
      if on {
          unsafe { (*addr_of_mut!(STATE)).last = None };
-@@ -91,7 +91,7 @@ fn set_text(h: u16, text: &[u8]) {
+@@ -105,7 +91,7 @@ fn set_text(h: u16, text: &[u8]) {
  }
  
  // UI tick
@@ -816,212 +1149,104 @@ index 7a38912..89a3718 100644
      let cmd = CMD.swap(0, Ordering::Acquire);
      if cmd != 0 {
          let r = if available() {
-@@ -125,7 +125,7 @@ pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
+@@ -139,15 +125,7 @@ pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
  }
  
  // UI thread, app thread aborted
+-/// UI thread, the app gone (lv::teardown, after the music tile's objects): the getter's buffer back to the heap.
+-pub fn release() {
+-    unsafe {
+-        let p = core::mem::replace(&mut *addr_of_mut!(OUT), core::ptr::null_mut());
+-        heap::free(RES, p.cast());
+-    }
+-}
+-
 -pub fn stop() { #[cfg(feature = "wp3")] return;
 +pub fn stop() {
      BOUND.store(false, Ordering::Release);
      CMD.store(0, Ordering::Relaxed);
      unsafe { (*addr_of_mut!(STATE)).info = [0; 0x82] };
 diff --git a/fw/wp2-loader/src/menu.rs b/fw/wp2-loader/src/menu.rs
-index bd1bfc7..28cb8f3 100644
+index 706b05b..28cb8f3 100644
 --- a/fw/wp2-loader/src/menu.rs
 +++ b/fw/wp2-loader/src/menu.rs
-@@ -57,6 +57,7 @@ pub fn scan() -> [Option<Entry>; ROWS] {
-     use crate::plat::fs; use wp2_core::layout::slot_path;
-     let mut found: [(Option<Entry>, *mut u8); ROWS] = [(None, core::ptr::null_mut()); ROWS];
-     let mut n = 0;
-+    let mut present = 0u16;
-     let mut file: fs::File = [0; 0x2C];
-     // a stub before 8 takes slots 0..7 only: 8.pkg..F.pkg left by a newer stub are not its apps
-     for slot in 0..crate::plat::stub_ram().slots() {
-@@ -66,6 +67,8 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+@@ -64,12 +64,10 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+         if fs::open(&mut file, &slot_path(slot, false), fs::READ) < 0 {
+             continue;
+         }
+-        // a package that opens is an app, even one this loader can't list (a newer abi_minor, a read error): its
+-        // named files stay
+-        present |= 1 << slot;
          let mut raw = [0u8; HEADER_SIZE];
          let ok = fs::read_exact(&mut file, &mut raw);
          if let Some(mut e) = entry(slot, &raw).filter(|_| ok) {
 +            present |= 1 << slot;
-+            crate::owner::adopt(slot, &e.name);
+             crate::owner::adopt(slot, &e.name);
              let mut desc = [0u8; wp2_core::pkg::ICON_DESC];
              if fs::read_exact(&mut file, &mut desc) {
-                 let icon = lv::read_icon(&mut file, &desc, e.size);
-@@ -83,6 +86,8 @@ pub fn scan() -> [Option<Entry>; ROWS] {
-         }
-         fs::close(&mut file);
-     }
-+    // the named files of apps since removed
-+    crate::owner::sweep(present, crate::plat::stub_ram().slots());
+@@ -91,7 +89,7 @@ pub fn scan() -> [Option<Entry>; ROWS] {
+     // the named files of apps since removed
+     crate::owner::sweep(present, crate::plat::stub_ram().slots());
      let order = order();
-     // ponytail: insertion sort, core's sort costs ~7 KiB of the 64 KiB loader region
+-    // ponytail: insertion sort, core's sort costs ~7 KiB of the loader region
++    // ponytail: insertion sort, core's sort costs ~7 KiB of the 64 KiB loader region
      for i in 1..n {
+         let mut j = i;
+         while j > 0 && found[j].0.map(|e| rank(&e, order)) < found[j - 1].0.map(|e| rank(&e, order)) {
 diff --git a/fw/wp2-loader/src/mic.rs b/fw/wp2-loader/src/mic.rs
-new file mode 100644
-index 0000000..eaf033d
---- /dev/null
+index 9e99379..eaf033d 100644
+--- a/fw/wp2-loader/src/mic.rs
 +++ b/fw/wp2-loader/src/mic.rs
-@@ -0,0 +1,156 @@
-+// The mic for apps (docs/abi-1.4.md, "Mic"): 16 kHz 16-bit PCM from the stock audio_record, as the factory mic
-+// test records (wp2_core::stock, REC_*). Passed on as the recorder makes it: the emulator gives 32000 B/s (mono);
-+// the factory test splits it as two channels, so an app tells them apart by the rate.
-+//
-+// Same safety model as audio.rs: every stock call runs on the UI tick; the app thread only copies out of PCM. The
-+// recorder lives while the app wants it, runs in the foreground and is not paused, and holds the wake lock. One
-+// buffer from the media heap holds the stock's ring stream and PCM; it is freed only once the app thread is gone
-+// (`stop`), so a read can never meet a freed buffer.
-+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+@@ -7,13 +7,14 @@
+ // buffer from the media heap holds the stock's ring stream and PCM; it is freed only once the app thread is gone
+ // (`stop`), so a read can never meet a freed buffer.
+ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+-use wp2_core::layout::stub_ram;
 +use crate::plat::stub_ram;
-+use wp2_core::lvcmd::AudioCmd;
+ use wp2_core::lvcmd::AudioCmd;
+-use wp2_core::stock::*;
 +use crate::plat::stock::*;
-+
-+const E_ARG: i32 = -22;
-+const E_NOMEM: i32 = -12;
+ 
+ const E_ARG: i32 = -22;
+ const E_NOMEM: i32 = -12;
+-const WAKE_ID: u32 = 0xF2;
 +// a free wake-lock id next to the menu view's 0x147 (below the 0x150 bound)
 +const WAKE_ID: u32 = 0x14B; // 0x149 is the stock's (model.rs); 0x14A is left to Set Light (upstream PR 28)
-+/// The stock's ring and ours (256 ms of mono, 128 ms of stereo).
-+const STREAM_SIZE: u32 = 4096;
-+const PCM_SIZE: u32 = 8192;
-+
-+static WANT: AtomicBool = AtomicBool::new(false);
-+static ERROR: AtomicI32 = AtomicI32::new(0);
-+/// the buffer (0 none): [stream ring | PCM]
-+static MEM: AtomicU32 = AtomicU32::new(0);
-+// free-running byte counts of PCM: HEAD written by the UI thread, TAIL by the app thread
-+static HEAD: AtomicU32 = AtomicU32::new(0);
-+static TAIL: AtomicU32 = AtomicU32::new(0);
-+// UI thread only: the recorder and its stream
-+static REC: AtomicU32 = AtomicU32::new(0);
-+static STREAM: AtomicU32 = AtomicU32::new(0);
-+
-+// app thread
+ /// The stock's ring and ours (256 ms of mono, 128 ms of stereo).
+ const STREAM_SIZE: u32 = 4096;
+ const PCM_SIZE: u32 = 8192;
+@@ -30,7 +31,7 @@ static REC: AtomicU32 = AtomicU32::new(0);
+ static STREAM: AtomicU32 = AtomicU32::new(0);
+ 
+ // app thread
+-pub fn request(cmd: AudioCmd) -> i32 { #[cfg(feature = "wp3")] return -22; // not ported to the Watch 3 Pro
 +pub fn request(cmd: AudioCmd) -> i32 {
-+    match cmd {
-+        AudioCmd::MicOpen => {
-+            ERROR.store(0, Ordering::Relaxed);
-+            WANT.store(true, Ordering::Release);
-+            0
-+        }
-+        AudioCmd::MicClose => {
-+            WANT.store(false, Ordering::Release);
-+            0
-+        }
-+        AudioCmd::MicRead { ptr, len } => read(ptr, len),
-+        _ => E_ARG,
-+    }
-+}
-+
-+/// Bytes copied to `ptr` (whole samples), or the error of the last open.
-+fn read(ptr: u32, len: u32) -> i32 {
-+    let e = ERROR.load(Ordering::Relaxed);
-+    let mem = MEM.load(Ordering::Acquire);
-+    if e != 0 || mem == 0 {
-+        return e;
-+    }
-+    let ram = stub_ram();
-+    let (block, size) = (ram.app_block, ram.app_size);
-+    if ptr < block || ptr - block > size || len > size - (ptr - block) {
-+        return E_ARG;
-+    }
-+    let tail = TAIL.load(Ordering::Relaxed);
-+    let n = HEAD.load(Ordering::Acquire).wrapping_sub(tail).min(len) & !1;
-+    let pcm = (mem + STREAM_SIZE) as *const u8;
-+    for i in 0..n {
-+        unsafe { *((ptr + i) as *mut u8) = *pcm.add(((tail + i) % PCM_SIZE) as usize) };
-+    }
-+    TAIL.store(tail.wrapping_add(n), Ordering::Release);
-+    n as i32
-+}
-+
-+fn close() {
-+    let h = REC.swap(0, Ordering::Relaxed);
-+    if h != 0 {
-+        stock!(REC_STOP, fn(u32) -> i32)(h);
-+        stock!(REC_DESTROY, fn(u32) -> i32)(h);
-+        stock!(STREAM_FREE, fn(u32))(STREAM.swap(0, Ordering::Relaxed));
-+        stock!(WAKE_UNLOCK, fn(u32))(WAKE_ID);
-+    }
-+}
-+
-+fn open() {
-+    let mut mem = MEM.load(Ordering::Relaxed);
-+    if mem == 0 {
-+        mem = stock!(PS_ALLOC, fn(u32) -> u32)(STREAM_SIZE + PCM_SIZE);
-+        if mem == 0 {
-+            ERROR.store(E_NOMEM, Ordering::Relaxed);
-+            return;
-+        }
-+        MEM.store(mem, Ordering::Release);
-+    }
-+    let stream = stock!(RING_STREAM, fn(u32, u32) -> u32)(mem, STREAM_SIZE);
-+    let h = if stream == 0 { 0 } else { stock!(REC_CREATE, fn(u32, u32, u32, u32, u32, u32) -> u32)(5, 16, 16, 1, 1, stream) };
-+    if h == 0 {
-+        if stream != 0 {
-+            stock!(STREAM_FREE, fn(u32))(stream);
-+        }
-+        ERROR.store(E_NOMEM, Ordering::Relaxed);
-+        return;
-+    }
-+    STREAM.store(stream, Ordering::Relaxed);
-+    REC.store(h, Ordering::Relaxed);
-+    // a new recording: nothing old
-+    TAIL.store(HEAD.load(Ordering::Relaxed), Ordering::Release);
-+    stock!(REC_START, fn(u32) -> i32)(h);
-+    stock!(WAKE_LOCK, fn(u32))(WAKE_ID);
-+}
-+
-+// UI tick
+     match cmd {
+         AudioCmd::MicOpen => {
+             ERROR.store(0, Ordering::Relaxed);
+@@ -106,7 +107,7 @@ fn open() {
+ }
+ 
+ // UI tick
+-pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
 +pub fn tick(running: bool, paused: bool) {
-+    let want = WANT.load(Ordering::Acquire);
-+    if !running || paused || !want {
-+        close();
-+        return;
-+    }
-+    let h = REC.load(Ordering::Relaxed);
-+    if h == 0 {
-+        if ERROR.load(Ordering::Relaxed) == 0 {
-+            open();
-+        }
-+        return;
-+    }
-+    // what the recorder made, as it is (16-bit samples; the app finds mono or stereo by the rate); when the app
-+    // has not taken PCM, the newest is dropped
-+    let mem = MEM.load(Ordering::Relaxed);
-+    let pcm = (mem + STREAM_SIZE) as *mut u8;
-+    loop {
-+        let mut head = HEAD.load(Ordering::Relaxed);
-+        let room = PCM_SIZE - head.wrapping_sub(TAIL.load(Ordering::Acquire));
-+        let at = head % PCM_SIZE;
-+        let want = room.min(PCM_SIZE - at) & !3;
-+        let have = stock!(STREAM_LENGTH, fn(u32) -> i32)(stock!(REC_STREAM, fn(u32) -> u32)(h));
-+        if have < 4 || want == 0 {
-+            break;
-+        }
-+        let got = stock!(REC_READ, fn(u32, *mut u8, u32) -> i32)(h, unsafe { pcm.add(at as usize) }, (have as u32).min(want) & !3);
-+        if got <= 0 {
-+            break;
-+        }
-+        head = head.wrapping_add(got as u32);
-+        HEAD.store(head, Ordering::Release);
-+    }
-+}
-+
-+// UI thread, app thread aborted
+     let want = WANT.load(Ordering::Acquire);
+     if !running || paused || !want {
+         close();
+@@ -142,7 +143,7 @@ pub fn tick(running: bool, paused: bool) { #[cfg(feature = "wp3")] return;
+ }
+ 
+ // UI thread, app thread aborted
+-pub fn stop() { #[cfg(feature = "wp3")] return;
 +pub fn stop() {
-+    WANT.store(false, Ordering::Release);
-+    close();
-+    ERROR.store(0, Ordering::Relaxed);
-+    let mem = MEM.swap(0, Ordering::AcqRel);
-+    if mem != 0 {
-+        stock!(PS_FREE, fn(u32))(mem);
-+    }
-+    HEAD.store(0, Ordering::Release);
-+    TAIL.store(0, Ordering::Release);
-+}
+     WANT.store(false, Ordering::Release);
+     close();
+     ERROR.store(0, Ordering::Relaxed);
 diff --git a/fw/wp2-loader/src/motor.rs b/fw/wp2-loader/src/motor.rs
-index 6627d9d..535191a 100644
+index fd284f6..535191a 100644
 --- a/fw/wp2-loader/src/motor.rs
 +++ b/fw/wp2-loader/src/motor.rs
-@@ -14,10 +14,12 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
+@@ -14,22 +14,79 @@ static LOCKED: AtomicBool = AtomicBool::new(false);
  // millis() | 1 of the off->on switch, 0 while off
  static ON_SINCE: AtomicU32 = AtomicU32::new(0);
  
@@ -1034,11 +1259,16 @@ index 6627d9d..535191a 100644
  fn set_clock(v: u32) {
      unsafe { (CMU_PWMCLK as *mut u32).write_volatile(v) }
  }
-@@ -29,7 +31,62 @@ pub fn reset() {
+ 
+-pub fn reset() { #[cfg(feature = "wp3")] crate::plat::haptic::reset();
++pub fn reset() {
+     PAUSED.store(false, Ordering::Release);
+     LOCKED.store(false, Ordering::Release);
+ }
  
  // App thread. No BASEPRI around the driver: pin_set_cycles logs through the Zephyr log subsystem before its own
  // BASEPRI section, not proven non-blocking. A UI-thread cut that preempts the write is caught by the re-check.
--pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature = "wp3")] return crate::plat::E_NODEV; // haptic chip: M3
+-pub extern "C" fn motor(duty_permille: u16, freq_hz: u16) -> i32 { #[cfg(feature = "wp3")] return crate::plat::haptic::motor(duty_permille, freq_hz);
 +#[cfg(feature = "wp3")]
 +static HAPTIC: wp2_core::pwm::Haptic = wp2_core::pwm::Haptic::new();
 +// the stock effect that runs until stopped (1 s on, repeated)
@@ -1102,135 +1332,107 @@ index 6627d9d..535191a 100644
      rc.min(0)
  }
  
--pub fn off() { #[cfg(feature = "wp3")] return;
+-pub fn off() { #[cfg(feature = "wp3")] return crate::plat::haptic::stop();
 +#[cfg(not(feature = "wp3"))]
 +pub fn off() {
      stock!(driver(PIN_OFF), fn(u32, u32) -> i32)(PWM_DEVICE, CH);
      set_clock(STOCK_CLOCK);
      ON_SINCE.store(0, Ordering::Release);
-@@ -60,7 +118,8 @@ pub fn off() { #[cfg(feature = "wp3")] return;
+@@ -60,7 +118,8 @@ pub fn off() { #[cfg(feature = "wp3")] return crate::plat::haptic::stop();
  
  // UI tick (20 ms): continuous run is capped at CAP_MS, then the motor stays locked; also catches a motor()
  // that raced the pause
--pub fn watchdog() { #[cfg(feature = "wp3")] return;
+-pub fn watchdog() { #[cfg(feature = "wp3")] return crate::plat::haptic::tick();
 +#[cfg(not(feature = "wp3"))]
 +pub fn watchdog() {
      let since = ON_SINCE.load(Ordering::Acquire);
      if since == 0 {
          return;
 diff --git a/fw/wp2-loader/src/owner.rs b/fw/wp2-loader/src/owner.rs
-new file mode 100644
-index 0000000..a087d25
---- /dev/null
+index 5359aaa..a087d25 100644
+--- a/fw/wp2-loader/src/owner.rs
 +++ b/fw/wp2-loader/src/owner.rs
-@@ -0,0 +1,102 @@
-+// An app's named files (FILE: `/NAND:/wp2apps/<d>_<name>`, svc::file) belong to the app that wrote them, not to the
-+// slot: `<d>.own` holds that app's package name. The stub's DELETE and END clear `.dat`, `.wgt` and the start blob
-+// but know nothing of named files, so the loader settles it:
-+// - `adopt` when an app starts (svc::start) and for each app the menu lists: no marker → this app's (files kept, as
-+//   for files written before markers); the same name → kept (an update of the same app); another name → the old
-+//   app's files deleted, the marker rewritten.
-+// - `sweep` when the menu lists the apps: a marker in a slot with no app → its files and the marker deleted.
+@@ -5,12 +5,11 @@
+ //   for files written before markers); the same name → kept (an update of the same app); another name → the old
+ //   app's files deleted, the marker rewritten.
+ // - `sweep` when the menu lists the apps: a marker in a slot with no app → its files and the marker deleted.
+-use wp2_core::fs;
 +use crate::plat::{fs, stock};
-+use wp2_core::layout::{owner_path, DIR};
-+
-+/// The slot's app now is `name` (its package header's name field, NUL-padded).
+ use wp2_core::layout::{owner_path, DIR};
+-use wp2_core::stock;
+ 
+ /// The slot's app now is `name` (its package header's name field, NUL-padded).
+-pub fn adopt(slot: u8, name: &[u8; 24]) { #[cfg(feature = "wp3")] return;
 +pub fn adopt(slot: u8, name: &[u8; 24]) {
-+    let path = owner_path(slot);
-+    let mut f: fs::File = [0; 0x2C];
-+    let mut was = [0u8; 24];
-+    if fs::open(&mut f, &path, fs::READ) >= 0 {
-+        let ok = fs::read_exact(&mut f, &mut was);
-+        fs::close(&mut f);
-+        if ok && &was == name {
-+            return;
-+        }
-+        if ok {
-+            delete_files(1 << slot);
-+        }
-+    }
-+    fs::unlink(&path);
-+    if fs::open(&mut f, &path, fs::WRITE | fs::CREATE) >= 0 {
-+        fs::write(&mut f, name);
-+        fs::close(&mut f);
-+    }
-+}
-+
-+/// The menu found apps in the slots of `present` (bits): the named files of a slot left empty go.
+     let path = owner_path(slot);
+     let mut f: fs::File = [0; 0x2C];
+     let mut was = [0u8; 24];
+@@ -32,7 +31,7 @@ pub fn adopt(slot: u8, name: &[u8; 24]) { #[cfg(feature = "wp3")] return;
+ }
+ 
+ /// The menu found apps in the slots of `present` (bits): the named files of a slot left empty go.
+-pub fn sweep(present: u16, slots: u8) { #[cfg(feature = "wp3")] return;
 +pub fn sweep(present: u16, slots: u8) {
-+    let mut f: fs::File = [0; 0x2C];
-+    let mut gone = 0u16;
-+    for slot in 0..slots.min(16) {
-+        if present >> slot & 1 == 0 && fs::open(&mut f, &owner_path(slot), fs::READ) >= 0 {
-+            fs::close(&mut f);
-+            fs::unlink(&owner_path(slot));
-+            gone |= 1 << slot;
-+        }
-+    }
-+    if gone != 0 {
-+        delete_files(gone);
-+    }
-+}
-+
-+const BATCH: usize = 4;
-+const NAME: usize = 24;
-+
-+/// Deletes `<d>_*` for each slot d in `slots` (bits): a directory pass collects up to BATCH names, they go, again
-+/// till a pass finds none (no unlink while the directory is open).
-+fn delete_files(slots: u16) {
-+    type Open = extern "C" fn(*mut u32, *const u8) -> i32;
-+    type Read = extern "C" fn(*mut u32, *mut u32) -> i32;
-+    type Close = extern "C" fn(*mut u32) -> i32;
-+    let open: Open = unsafe { core::mem::transmute(stock::FS_OPENDIR as usize) };
-+    let read: Read = unsafe { core::mem::transmute(stock::FS_READDIR as usize) };
-+    let close: Close = unsafe { core::mem::transmute(stock::FS_CLOSEDIR as usize) };
-+    let dir_len = DIR.len() - 1;
-+    // a pass at most per file and slot's worth: never loops for good on a file that won't go
-+    for _ in 0..64 {
-+        let mut names = [[0u8; NAME]; BATCH];
-+        let mut n = 0;
-+        let mut dir = [0u32; 4];
-+        if open(dir.as_mut_ptr(), DIR.as_ptr()) < 0 {
-+            return;
-+        }
+     let mut f: fs::File = [0; 0x2C];
+     let mut gone = 0u16;
+     for slot in 0..slots.min(16) {
+@@ -68,7 +67,7 @@ fn delete_files(slots: u16) {
+         if open(dir.as_mut_ptr(), DIR.as_ptr()) < 0 {
+             return;
+         }
+-        let mut entry = [0u32; 66];
 +        let mut entry = [0u32; 67]; // 0x10C: the Watch 3 Pro adds date/time at +0x108
-+        while n < BATCH && read(dir.as_mut_ptr(), entry.as_mut_ptr()) >= 0 {
-+            let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), 264) };
-+            let len = raw[1..257].iter().position(|&c| c == 0).unwrap_or(256);
-+            if len == 0 {
-+                break;
-+            }
-+            let name = &raw[1..1 + len];
-+            let d = match name[0] {
-+                c @ b'0'..=b'9' => c - b'0',
-+                c @ b'A'..=b'F' => c - b'A' + 10,
-+                _ => continue,
-+            };
-+            if len >= 3 && len < NAME && name[1] == b'_' && slots >> d & 1 != 0 {
-+                names[n][..len].copy_from_slice(name);
-+                n += 1;
-+            }
-+        }
-+        close(dir.as_mut_ptr());
-+        if n == 0 {
-+            return;
-+        }
-+        for name in &names[..n] {
-+            let len = name.iter().position(|&c| c == 0).unwrap_or(NAME);
-+            // "/NAND:/wp2apps/" + name + NUL
-+            let mut path = [0u8; 48];
-+            path[..dir_len].copy_from_slice(&DIR[..dir_len]);
-+            path[dir_len] = b'/';
-+            path[dir_len + 1..dir_len + 1 + len].copy_from_slice(&name[..len]);
-+            fs::unlink(&path);
-+        }
-+    }
-+}
+         while n < BATCH && read(dir.as_mut_ptr(), entry.as_mut_ptr()) >= 0 {
+             let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), 264) };
+             let len = raw[1..257].iter().position(|&c| c == 0).unwrap_or(256);
 diff --git a/fw/wp2-loader/src/plat.rs b/fw/wp2-loader/src/plat.rs
-index b051525..db58762 100644
+index 4405c69..db58762 100644
 --- a/fw/wp2-loader/src/plat.rs
 +++ b/fw/wp2-loader/src/plat.rs
-@@ -77,8 +77,12 @@ mod wp3 {
+@@ -8,41 +8,12 @@
+ #[cfg(not(feature = "wp3"))]
+ pub use wp2_core::layout::stub_ram;
+ #[cfg(not(feature = "wp3"))]
+-pub use wp2_core::{fs, load, stock};
++pub use wp2_core::{fs, heap, load, stock};
+ #[cfg(not(feature = "wp3"))]
+ pub use wp2_core::chan::{listening, session_word};
+ #[cfg(not(feature = "wp3"))]
+ pub use wp2_core::events::{map_key, popup_covers};
+ 
+-#[cfg(not(feature = "wp3"))]
+-pub const HEAP_MODEL: &wp2_core::model::Model = &wp2_core::model::WP2;
+-#[cfg(feature = "wp3")]
+-pub const HEAP_MODEL: &wp2_core::model::Model = &wp2_core::model::WP3;
+-
+-pub mod heap {
+-    pub use wp2_core::heap::{FB, RES};
+-
+-    pub fn alloc(ty: u32, size: u32, align: u32) -> *mut u8 {
+-        #[cfg(not(feature = "wp3"))]
+-        if let Some(ptr) = crate::memory::alloc_while_active(ty, size, align) {
+-            return ptr;
+-        }
+-        #[cfg(not(feature = "wp3"))]
+-        return wp2_core::heap::alloc(ty, size, align);
+-        #[cfg(feature = "wp3")]
+-        return wp2_core::port::alloc(super::HEAP_MODEL, ty, size, align);
+-    }
+-
+-    /// # Safety
+-    /// `p` is null or a block of type `ty` from `alloc` or the stock loader.
+-    pub unsafe fn free(ty: u32, p: *mut u8) {
+-        #[cfg(not(feature = "wp3"))]
+-        unsafe { wp2_core::heap::free(ty, p) };
+-        #[cfg(feature = "wp3")]
+-        unsafe { wp2_core::port::free(super::HEAP_MODEL, ty, p) };
+-    }
+-}
+-
+ #[cfg(not(feature = "wp3"))]
+ pub mod view {
+     // the launcher's early-suspend / late-resume to the top view (docs/recon.md, "Screen-off and the app view")
+@@ -106,8 +77,12 @@ mod wp3 {
          pub const FS_READDIR: u32 = M.fs_readdir;
          pub const FS_STAT: u32 = M.fs_stat;
          pub const FS_STATVFS: u32 = M.fs_statvfs;
@@ -1245,7 +1447,7 @@ index b051525..db58762 100644
          pub const HR_BPM: u32 = opt(M.hr_bpm);
          pub const HR_OWNER: u32 = opt(M.hr_owner);
          pub const HR_WEAR: u32 = opt(M.hr_wear);
-@@ -184,6 +188,31 @@ mod wp3 {
+@@ -213,6 +188,31 @@ mod wp3 {
          pub const UX2SYS_SET: u32 = M.ux2sys_set;
          pub const UX2SYS_SET_LEN: u32 = M.ux2sys_set_len;
          pub const VIEW_LAYOUT: u32 = M.view_layout;
@@ -1277,7 +1479,16 @@ index b051525..db58762 100644
          pub const WAKE_LOCK: u32 = M.wake_lock;
          pub const WAKE_UNLOCK: u32 = M.wake_unlock;
      }
-@@ -239,6 +268,20 @@ mod wp3 {
+@@ -242,7 +242,7 @@ mod wp3 {
+         pub const ARC_VALUE: usize = M.arc_value as usize;
+     }
+ 
+-    /// What an ABI call with no Watch 3 Pro implementation yet returns (GPS, heart rate, phone media, the
++    /// What an ABI call with no Watch 3 Pro implementation yet returns (motor, GPS, heart rate, phone media, the
+     /// music tile): -19 (ENODEV). Each is a milestone M3 item.
+     pub const E_NODEV: i32 = -19;
+     const E_IO: i32 = -5;
+@@ -268,6 +268,20 @@ mod wp3 {
          0
      }
  
@@ -1298,150 +1509,226 @@ index b051525..db58762 100644
      pub fn stub_ram() -> &'static mut wp2_core::layout::StubRam {
          port::stub_ram(M)
      }
-@@ -276,7 +319,7 @@ mod wp3 {
-     pub mod fs {
-         use super::M;
-         use wp2_core::port;
--        pub use wp2_core::port::{File, CREATE, READ, WRITE};
-+        pub use wp2_core::port::{File, APPEND, CREATE, READ, WRITE};
+@@ -336,6 +350,21 @@ mod wp3 {
+         }
+     }
  
-         pub fn open(file: &mut File, path: &[u8], flags: u8) -> i32 {
-             port::open(M, file, path, flags)
++    pub mod heap {
++        use super::M;
++        pub use wp2_core::heap::{FB, RES};
++
++        pub fn alloc(ty: u32, size: u32, align: u32) -> *mut u8 {
++            wp2_core::port::alloc(M, ty, size, align)
++        }
++
++        /// # Safety
++        /// `p` is NULL or a block of type `ty` from `alloc`.
++        pub unsafe fn free(ty: u32, p: *mut u8) {
++            unsafe { wp2_core::port::free(M, ty, p) }
++        }
++    }
++
+     pub mod load {
+         use super::M;
+         use wp2_core::pkg::Header;
+@@ -349,87 +378,4 @@ mod wp3 {
+             wp2_core::port::sync_psram(M, block, len)
+         }
+     }
+-    /// ABI `motor` on the haptic chip. The app thread only records the wish; the UI tick (20 ms, `tick`) is the one
+-    /// caller of the stock vibrate function, as stock code calls it from the UI thread. On = the stock continuous
+-    /// effect, off = strength 0. The Watch Pro 2 rules hold: range check, -3 while paused, the 2000 ms cap, then -4
+-    /// until motor(0).
+-    pub mod haptic {
+-        use super::M;
+-        use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+-        use wp2_core::pwm::{decide, haptic_step, haptic_strength, mark_on, over_cap, E_LOCKED, E_PAUSED, HAPTIC_CONTINUOUS};
+-
+-        const VIBRATE: u32 = super::req(M.stock_vibrate);
+-        static WANT: AtomicU32 = AtomicU32::new(0);
+-        static SENT: AtomicU32 = AtomicU32::new(0);
+-        static LOCKED: AtomicBool = AtomicBool::new(false);
+-        static ON_SINCE: AtomicU32 = AtomicU32::new(0);
+-
+-        fn paused() -> bool {
+-            crate::motor::PAUSED.load(Ordering::Acquire)
+-        }
+-
+-        pub fn reset() {
+-            LOCKED.store(false, Ordering::Release);
+-        }
+-
+-        pub fn motor(duty_permille: u16, freq_hz: u16) -> i32 {
+-            match decide(duty_permille, freq_hz, paused(), LOCKED.load(Ordering::Acquire)) {
+-                Err(e) => e,
+-                Ok(None) => {
+-                    off();
+-                    LOCKED.store(false, Ordering::Release);
+-                    0
+-                }
+-                Ok(Some(_)) => {
+-                    mark_on(&ON_SINCE, crate::app::millis());
+-                    WANT.store(haptic_strength(duty_permille).into(), Ordering::Release);
+-                    // a cut (cap, pause) ran since the checks above: it cleared ON_SINCE, so without this the wish
+-                    // just stored would run with no cap
+-                    if ON_SINCE.load(Ordering::Acquire) == 0 || paused() || LOCKED.load(Ordering::Acquire) {
+-                        off();
+-                        return if LOCKED.load(Ordering::Acquire) { E_LOCKED } else { E_PAUSED };
+-                    }
+-                    0
+-                }
+-            }
+-        }
+-
+-        /// The wish only; the chip follows on the next UI tick (or at once from `stop`, on the UI thread).
+-        pub fn off() {
+-            WANT.store(0, Ordering::Release);
+-            ON_SINCE.store(0, Ordering::Release);
+-        }
+-
+-        fn apply() {
+-            let want = WANT.load(Ordering::Acquire) as u16;
+-            if let Some(strength) = haptic_step(want, SENT.load(Ordering::Acquire) as u16) {
+-                let effect = if strength == 0 { 0 } else { HAPTIC_CONTINUOUS };
+-                stock!(VIBRATE, fn(u32, u32) -> i32)(strength.into(), effect.into());
+-                SENT.store(strength.into(), Ordering::Release);
+-            }
+-        }
+-
+-        /// UI thread, every 20 ms: the cap, the pause cut, then the chip.
+-        pub fn tick() {
+-            let since = ON_SINCE.load(Ordering::Acquire);
+-            if since == 0 {
+-                // a wish with no start time has no cap (a motor() call that raced a cut): never let it run
+-                WANT.store(0, Ordering::Release);
+-            } else {
+-                if over_cap(crate::app::millis(), since) {
+-                    LOCKED.store(true, Ordering::Release);
+-                    off();
+-                } else if paused() {
+-                    off();
+-                }
+-            }
+-            apply();
+-        }
+-
+-        /// UI thread (exit, force stop, crash, view delete): off now, not on the next tick.
+-        pub fn stop() {
+-            off();
+-            apply();
+-        }
+-    }
+ }
 diff --git a/fw/wp2-loader/src/status.rs b/fw/wp2-loader/src/status.rs
-new file mode 100644
-index 0000000..a6625f3
---- /dev/null
+index 79ce536..a6625f3 100644
+--- a/fw/wp2-loader/src/status.rs
 +++ b/fw/wp2-loader/src/status.rs
-@@ -0,0 +1,176 @@
-+// The status bar on every app, as the stock workouts' top line: the watch GPS's strength in three bars while the
-+// app holds the GPS, and the time. LVGL objects over the app's image (or its LVGL root), so LVGL draws them over
-+// whatever the app draws and the app's pixels are never touched; non-clickable, touches go through to the app.
-+use core::ffi::c_void;
-+use core::ptr::{addr_of_mut, null_mut};
+@@ -3,15 +3,15 @@
+ // whatever the app draws and the app's pixels are never touched; non-clickable, touches go through to the app.
+ use core::ffi::c_void;
+ use core::ptr::{addr_of_mut, null_mut};
+-use wp2_core::stock::*;
 +use core::sync::atomic::{AtomicBool, Ordering};
 +use crate::plat::stock::*;
 +use wp2_core::gps::clock12;
-+
-+type Obj = *mut c_void;
-+
-+const FLAG_HIDDEN: u32 = 1;
-+const FLAG_CLICKABLE: u32 = 2;
-+const FLAG_SCROLLABLE: u32 = 1 << 4;
-+const LV_STYLE_BORDER_WIDTH: u32 = 0x32;
-+const LV_STYLE_SHADOW_WIDTH: u32 = 0x50;
-+const TEXT_ALIGN_CENTER: u32 = 2;
-+
-+/// Where it sits: centred at the very top of the round panel (the chord there is ~120 px), over every app's title.
-+const Y: i32 = 4;
-+const LABEL_W: i32 = 72;
-+const BAR_W: i32 = 3;
-+const BAR_H: i32 = 17;
-+const BAR_GAP: i32 = 3;
-+/// bars, a gap, the time: their width together
-+const BARS_W: i32 = 3 * BAR_W + 2 * BAR_GAP;
-+const WHITE: u32 = 0xFFFF;
-+const GREY: u32 = 0x4208;
-+const EVERY_MS: u32 = 500;
-+
+ 
+ type Obj = *mut c_void;
+ 
+ const FLAG_HIDDEN: u32 = 1;
+ const FLAG_CLICKABLE: u32 = 2;
+ const FLAG_SCROLLABLE: u32 = 1 << 4;
+-// LV_OBJ_FLAG_FLOATING (8.3): out of the parent's layout (an app's flex root) and its scrolling
+-const FLAG_FLOATING: u32 = 1 << 18;
+ const LV_STYLE_BORDER_WIDTH: u32 = 0x32;
+ const LV_STYLE_SHADOW_WIDTH: u32 = 0x50;
+ const TEXT_ALIGN_CENTER: u32 = 2;
+@@ -28,6 +28,9 @@ const WHITE: u32 = 0xFFFF;
+ const GREY: u32 = 0x4208;
+ const EVERY_MS: u32 = 500;
+ 
 +/// The app's wish (STATUS record, lv.rs): the bar shown; every app starts with it (app::launch).
 +pub static SHOWN: AtomicBool = AtomicBool::new(true);
 +
-+struct Status {
-+    parent: Obj,
-+    label: Obj,
-+    bars: [Obj; 3],
-+    font: [u32; 8],
-+    font_open: bool,
-+    /// what is shown: minute of the day (0xFFFF none), GPS level (0xFF the bars hidden)
-+    minute: u16,
-+    level: u8,
-+    at: u32,
+ struct Status {
+     parent: Obj,
+     label: Obj,
+@@ -38,6 +41,8 @@ struct Status {
+     minute: u16,
+     level: u8,
+     at: u32,
 +    /// the app hid the bar (SHOWN false), as last applied
 +    hidden: bool,
-+}
-+
-+static mut ST: Status = Status {
-+    parent: null_mut(),
-+    label: null_mut(),
-+    bars: [null_mut(); 3],
-+    font: [0; 8],
-+    font_open: false,
-+    minute: 0xFFFE,
-+    level: 0xFE,
-+    at: 0,
+ }
+ 
+ static mut ST: Status = Status {
+@@ -49,6 +54,7 @@ static mut ST: Status = Status {
+     minute: 0xFFFE,
+     level: 0xFE,
+     at: 0,
 +    hidden: false,
-+};
-+
-+fn st() -> &'static mut Status {
-+    unsafe { &mut *addr_of_mut!(ST) }
-+}
-+
-+fn style(obj: Obj, prop: u32, value: u32) {
-+    stock!(LV_OBJ_SET_LOCAL_STYLE_PROP, fn(Obj, u32, u32, u32))(obj, prop, value, 0)
-+}
-+
-+/// The bar on `parent` (the app's image, then its LVGL root if it makes one): any old one goes first.
+ };
+ 
+ fn st() -> &'static mut Status {
+@@ -60,7 +66,7 @@ fn style(obj: Obj, prop: u32, value: u32) {
+ }
+ 
+ /// The bar on `parent` (the app's image, then its LVGL root if it makes one): any old one goes first.
+-pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
 +pub fn attach(parent: Obj) {
-+    let s = st();
-+    if !s.parent.is_null() {
-+        for o in [s.label, s.bars[0], s.bars[1], s.bars[2]] {
-+            if !o.is_null() {
-+                stock!(LV_OBJ_DEL, fn(Obj))(o);
-+            }
-+        }
-+    }
-+    s.parent = parent;
-+    if parent.is_null() {
-+        return;
-+    }
-+    if !s.font_open {
-+        let path = b"/NAND:A/font24M.font\0";
-+        s.font_open = stock!(LVGL_BITMAP_FONT_OPEN, fn(*mut u32, *const u8) -> i32)(s.font.as_mut_ptr(), path.as_ptr()) == 0;
-+        if !s.font_open {
-+            s.font = unsafe { (LV_FONT_DEFAULT as *const [u32; 8]).read() };
-+        }
-+    }
-+    for b in s.bars.iter_mut() {
-+        let o = stock!(LV_OBJ_CREATE, fn(Obj) -> Obj)(parent);
-+        stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(o, BAR_W, BAR_H);
-+        stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(o, FLAG_CLICKABLE | FLAG_SCROLLABLE);
-+        style(o, LV_STYLE_BG_OPA, 0xFF);
-+        style(o, LV_STYLE_BORDER_WIDTH, 0);
-+        style(o, LV_STYLE_SHADOW_WIDTH, 0);
-+        style(o, LV_STYLE_RADIUS, 1);
-+        *b = o;
-+    }
-+    let l = stock!(LV_LABEL_CREATE, fn(Obj) -> Obj)(parent);
-+    stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(l, FLAG_CLICKABLE | FLAG_SCROLLABLE);
-+    stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(l, LABEL_W, 30);
-+    style(l, LV_STYLE_TEXT_FONT, s.font.as_ptr() as u32);
-+    style(l, LV_STYLE_TEXT_COLOR, WHITE);
-+    style(l, LV_STYLE_TEXT_OPA, 0xFF);
-+    style(l, LV_STYLE_TEXT_ALIGN, TEXT_ALIGN_CENTER);
-+    s.label = l;
+     let s = st();
+     if !s.parent.is_null() {
+         for o in [s.label, s.bars[0], s.bars[1], s.bars[2]] {
+@@ -84,7 +90,6 @@ pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
+         let o = stock!(LV_OBJ_CREATE, fn(Obj) -> Obj)(parent);
+         stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(o, BAR_W, BAR_H);
+         stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(o, FLAG_CLICKABLE | FLAG_SCROLLABLE);
+-        stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(o, FLAG_FLOATING);
+         style(o, LV_STYLE_BG_OPA, 0xFF);
+         style(o, LV_STYLE_BORDER_WIDTH, 0);
+         style(o, LV_STYLE_SHADOW_WIDTH, 0);
+@@ -93,28 +98,18 @@ pub fn attach(parent: Obj) { #[cfg(feature = "wp3")] return;
+     }
+     let l = stock!(LV_LABEL_CREATE, fn(Obj) -> Obj)(parent);
+     stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(l, FLAG_CLICKABLE | FLAG_SCROLLABLE);
+-    stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(l, FLAG_FLOATING);
+     stock!(LV_OBJ_SET_SIZE, fn(Obj, i32, i32))(l, LABEL_W, 30);
+     style(l, LV_STYLE_TEXT_FONT, s.font.as_ptr() as u32);
+     style(l, LV_STYLE_TEXT_COLOR, WHITE);
+     style(l, LV_STYLE_TEXT_OPA, 0xFF);
+     style(l, LV_STYLE_TEXT_ALIGN, TEXT_ALIGN_CENTER);
+     s.label = l;
+-    (s.minute, s.level, s.at) = (0xFFFE, 0xFE, 0);
 +    (s.minute, s.level, s.at, s.hidden) = (0xFFFE, 0xFE, 0, false);
-+    update(crate::app::millis(), true);
-+}
-+
-+/// The objects went with their parent (app exit): forget them, close the font.
+     update(crate::app::millis(), true);
+ }
+ 
+-/// After an app's batch: objects it made on `parent` since draw over the bar, so the bar is made again on top
+-/// (LVGL's move_foreground has no known address in the stock). The label is the bar's last object.
+-pub fn raise(parent: Obj) { #[cfg(feature = "wp3")] return;
+-    let s = st();
+-    if !parent.is_null() && s.parent == parent && stock!(LV_OBJ_GET_CHILD, fn(Obj, i32) -> Obj)(parent, -1) != s.label {
+-        attach(parent);
+-    }
+-}
+-
+ /// The objects went with their parent (app exit): forget them, close the font.
+-pub fn detach() { #[cfg(feature = "wp3")] return;
 +pub fn detach() {
-+    let s = st();
-+    s.parent = null_mut();
-+    s.label = null_mut();
-+    s.bars = [null_mut(); 3];
-+    if s.font_open {
-+        stock!(LVGL_BITMAP_FONT_CLOSE, fn(*mut u32))(s.font.as_mut_ptr());
-+        s.font_open = false;
-+    }
-+}
-+
-+/// UI thread, every tick: the time and the GPS bars, twice a second.
+     let s = st();
+     s.parent = null_mut();
+     s.label = null_mut();
+@@ -126,17 +121,33 @@ pub fn detach() { #[cfg(feature = "wp3")] return;
+ }
+ 
+ /// UI thread, every tick: the time and the GPS bars, twice a second.
+-pub fn tick() { #[cfg(feature = "wp3")] return;
 +pub fn tick() {
-+    update(crate::app::millis(), false);
-+}
-+
-+fn update(now: u32, force: bool) {
-+    let s = st();
+     update(crate::app::millis(), false);
+ }
+ 
+ fn update(now: u32, force: bool) {
+     let s = st();
+-    if s.label.is_null() || (!force && now.wrapping_sub(s.at) < EVERY_MS) {
 +    if s.label.is_null() {
 +        return;
 +    }
@@ -1459,185 +1746,196 @@ index 0000000..a6625f3
 +        }
 +    }
 +    if hide || (!force && now.wrapping_sub(s.at) < EVERY_MS) {
-+        return;
-+    }
-+    s.at = now;
+         return;
+     }
+     s.at = now;
+-    let minute = crate::svc::clock().map_or(0xFFFF, |(h, m)| u16::from(h) * 60 + u16::from(m));
 +    let minute = crate::plat::clock().map_or(0xFFFF, |(h, m)| u16::from(h) * 60 + u16::from(m));
-+    let level = crate::gps::level().unwrap_or(0xFF);
-+    if level != s.level {
-+        let bars = level != 0xFF;
-+        let x0 = 233 - (BARS_W + LABEL_W) / 2;
-+        for (i, &b) in s.bars.iter().enumerate() {
-+            if bars {
-+                stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(b, FLAG_HIDDEN);
-+                stock!(LV_OBJ_SET_POS, fn(Obj, i32, i32))(b, x0 + i as i32 * (BAR_W + BAR_GAP), Y + 5);
-+                style(b, LV_STYLE_BG_COLOR, if (i as u8) < level { WHITE } else { GREY });
-+            } else {
-+                stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(b, FLAG_HIDDEN);
-+            }
-+        }
-+        let lx = if bars { x0 + BARS_W } else { 233 - LABEL_W / 2 };
-+        stock!(LV_OBJ_SET_POS, fn(Obj, i32, i32))(s.label, lx, Y);
-+        s.level = level;
-+    }
-+    if minute != s.minute {
-+        let mut t = *b"--:--\0";
-+        if minute != 0xFFFF {
-+            t = clock12(minute);
-+        }
-+        stock!(LV_LABEL_SET_TEXT, fn(Obj, *const u8))(s.label, t.as_ptr());
-+        s.minute = minute;
-+    }
-+}
+     let level = crate::gps::level().unwrap_or(0xFF);
+     if level != s.level {
+         let bars = level != 0xFF;
+@@ -163,24 +174,3 @@ fn update(now: u32, force: bool) {
+         s.minute = minute;
+     }
+ }
+-
+-/// Minutes of the day as 12-hour time, NUL-ended: 0:05 → "12:05", 18:07 → "6:07".
+-pub fn clock12(minute: u16) -> [u8; 6] {
+-    let (h, m) = ((minute / 60 % 24) as u8, (minute % 60) as u8);
+-    let h = if h % 12 == 0 { 12 } else { h % 12 };
+-    if h >= 10 {
+-        [b'1', b'0' + h % 10, b':', b'0' + m / 10, b'0' + m % 10, 0]
+-    } else {
+-        [b'0' + h, b':', b'0' + m / 10, b'0' + m % 10, 0, 0]
+-    }
+-}
+-
+-/// A GPS level from the fix quality and satellites in use: 0 looking, 1-3 bars.
+-pub fn bars(fix: u8, sats: u8) -> u8 {
+-    match (fix, sats) {
+-        (0, _) => 0,
+-        (_, 8..) => 3,
+-        (_, 5..) => 2,
+-        _ => 1,
+-    }
+-}
 diff --git a/fw/wp2-loader/src/svc.rs b/fw/wp2-loader/src/svc.rs
-index 7b7689c..8a76127 100644
+index bfc117f..8a76127 100644
 --- a/fw/wp2-loader/src/svc.rs
 +++ b/fw/wp2-loader/src/svc.rs
-@@ -53,6 +53,7 @@ pub fn start(slot: u8, abi_minor: u8) {
- 
- // UI thread, app thread aborted
- pub fn stop() {
-+    file_close();
-     KEEP_ON.store(false, Ordering::Relaxed);
-     wake(false);
-     if channel() {
-@@ -253,3 +254,106 @@ pub extern "C" fn keep_screen_on(on: bool) -> i32 {
-     KEEP_ON.store(on, Ordering::Relaxed);
-     0
+@@ -217,18 +217,6 @@ pub extern "C" fn load(buf: *mut u8, cap: usize) -> i32 {
+     if bad { E_IO } else { 0 }
  }
-+
-+struct Reader {
-+    f: fs::File,
-+    path: [u8; 48],
-+    pos: usize,
-+    open: bool,
-+}
-+
-+static mut READER: Reader = Reader { f: [0; 0x2C], path: [0; 48], pos: 0, open: false };
-+
-+/// Closes the file a FILE read left open: before a write, and when the app ends.
-+pub fn file_close() {
-+    let rd = unsafe { &mut *core::ptr::addr_of_mut!(READER) };
-+    if rd.open {
-+        fs::close(&mut rd.f);
-+        rd.open = false;
-+    }
-+}
-+
+ 
+-/// The wall clock's hour and minute, None till the phone set it (the status bar).
+-pub fn clock() -> Option<(u8, u8)> {
+-    #[cfg(feature = "wp3")]
+-    return None;
+-    if unsafe { ((RTC_APP + 4) as *const u32).read_volatile() } == 0 {
+-        return None;
+-    }
+-    let mut raw = [0u8; 16];
+-    stock!(RTC_GET_TIME, fn(*mut u8))(raw.as_mut_ptr());
+-    Some((raw[2], raw[1]))
+-}
+-
+ pub extern "C" fn time(out: *mut Time) -> i32 { #[cfg(feature = "wp3")] return crate::plat::time(out); // UTC API
+     if out.is_null() || unsafe { ((RTC_APP + 4) as *const u32).read_volatile() } == 0 {
+         return E_IO;
+@@ -285,10 +273,9 @@ pub fn file_close() {
+     }
+ }
+ 
+-/// UI thread (lv::tick, a FILE record from lv_submit, wp2-core lvcmd::file): `/NAND:/wp2apps/<slot>_<name>`. A read lands in the batch
 +/// App thread (lv_submit FILE, wp2-core lvcmd::file): `/NAND:/wp2apps/<slot>_<name>`. A read lands in the batch
-+/// buffer (`batch`). NAND is written synchronously, like `save`.
-+pub fn file(cmd: wp2_core::lvcmd::FileCmd, batch: (*mut u8, usize)) -> i32 {
-+    use wp2_core::lvcmd::FileCmd;
-+    let Some(slot) = slot() else { return E_RANGE };
-+    let name = match cmd {
-+        FileCmd::Read { name, .. } | FileCmd::Write { name, .. } | FileCmd::Delete { name } => name,
-+        FileCmd::Emoji { .. } => b"emoji",
-+    };
-+    // "/NAND:/wp2apps/" + slot hex + "_" + name + NUL
-+    let mut path = [0u8; 48];
-+    let dir = &wp2_core::layout::DIR[..wp2_core::layout::DIR.len() - 1];
-+    path[..dir.len()].copy_from_slice(dir);
-+    let mut n = dir.len();
-+    path[n] = b'/';
-+    path[n + 1] = b"0123456789ABCDEF"[usize::from(slot & 15)];
-+    path[n + 2] = b'_';
-+    n += 3;
-+    path[n..n + name.len()].copy_from_slice(name);
-+    if matches!(cmd, FileCmd::Emoji { .. }) {
-+        // the stock's own emoji, read in place: nothing is copied or written
-+        const EMOJI: &[u8] = b"/NAND:C/emoji28.font";
-+        path = [0; 48];
-+        path[..EMOJI.len()].copy_from_slice(EMOJI);
-+    }
-+    let mut f: fs::File = [0; 0x2C];
-+    if !matches!(cmd, FileCmd::Read { .. } | FileCmd::Emoji { .. }) {
-+        file_close();
-+    }
-+    match cmd {
-+        FileCmd::Read { skip, .. } | FileCmd::Emoji { skip } => {
-+            // the batch buffer itself takes the bytes (lv::submit checked it lies in the app block)
-+            let out = unsafe { core::slice::from_raw_parts_mut(batch.0, batch.1) };
-+            let rd = unsafe { &mut *core::ptr::addr_of_mut!(READER) };
-+            // the stock fs table has no seek: the last file read stays open, so chunk after chunk is linear
-+            if !(rd.open && rd.path == path && rd.pos == skip as usize) {
-+                if rd.open {
-+                    fs::close(&mut rd.f);
-+                }
-+                rd.open = false;
-+                let rc = fs::open(&mut rd.f, &path, fs::READ);
-+                if rc < 0 {
-+                    return rc;
-+                }
-+                rd.open = true;
-+                rd.path = path;
-+                rd.pos = 0;
-+                let mut left = skip as usize;
-+                while left > 0 {
-+                    let k = left.min(out.len());
-+                    let r = fs::read(&mut rd.f, &mut out[..k]);
-+                    if r <= 0 {
-+                        return 0;
-+                    }
-+                    left -= r as usize;
-+                    rd.pos += r as usize;
-+                }
-+            }
-+            let mut got = 0;
-+            while got < out.len() {
-+                let r = fs::read(&mut rd.f, &mut out[got..]);
-+                if r <= 0 {
-+                    break;
-+                }
-+                got += r as usize;
-+            }
-+            rd.pos += got;
-+            got as i32
-+        }
-+        FileCmd::Write { data, append, .. } => {
-+            if !append {
-+                fs::unlink(&path);
-+            }
-+            let rc = fs::open(&mut f, &path, fs::WRITE | fs::CREATE | if append { fs::APPEND } else { 0 });
-+            if rc < 0 {
-+                return rc;
-+            }
-+            let w = fs::write(&mut f, data);
-+            fs::close(&mut f);
-+            w
-+        }
-+        FileCmd::Delete { .. } => fs::unlink(&path),
-+    }
-+}
+ /// buffer (`batch`). NAND is written synchronously, like `save`.
+ pub fn file(cmd: wp2_core::lvcmd::FileCmd, batch: (*mut u8, usize)) -> i32 {
+-    #[cfg(feature = "wp3")] return -22; // not ported to the Watch 3 Pro
+     use wp2_core::lvcmd::FileCmd;
+     let Some(slot) = slot() else { return E_RANGE };
+     let name = match cmd {
 diff --git a/fw/wp2-loader/src/ui.rs b/fw/wp2-loader/src/ui.rs
-index d50b9a2..a466489 100644
+index 914693a..a466489 100644
 --- a/fw/wp2-loader/src/ui.rs
 +++ b/fw/wp2-loader/src/ui.rs
-@@ -88,9 +88,16 @@ pub fn layout(data: *mut c_void, input: Cb, tick: Cb) -> Obj {
+@@ -37,7 +37,6 @@ pub fn count_present() {
+     count(0, 1);
+ }
+ 
+-#[derive(Clone, Copy)]
+ #[repr(C)]
+ struct ImgDsc {
+     header: u32,
+@@ -45,35 +44,16 @@ struct ImgDsc {
+     data: *const u8,
+ }
+ 
+-const EMPTY_DSC: ImgDsc = ImgDsc { header: 0, data_size: 0, data: null() };
+-
+-fn frame_image(data: *const u8) -> ImgDsc {
+-    ImgDsc { header: CF_TRUE_COLOR | (W as u32) << 10 | (H as u32) << 21, data_size: FB_BYTES, data }
+-}
+-
+-// disp and front are read only by swap_frame (WP2)
+-#[cfg_attr(feature = "wp3", allow(dead_code))]
+ struct Ui {
+     fb: *mut u8,
+-    disp: Obj,
+     scr: Obj,
+     input: Option<Cb>,
+     img: Obj,
+     timer: *mut c_void,
+-    dsc: [ImgDsc; 2],
+-    front: usize,
++    dsc: ImgDsc,
+ }
+ 
+-static mut UI: Ui = Ui {
+-    fb: null_mut(),
+-    disp: null_mut(),
+-    scr: null_mut(),
+-    input: None,
+-    img: null_mut(),
+-    timer: null_mut(),
+-    dsc: [EMPTY_DSC; 2],
+-    front: 0,
+-};
++static mut UI: Ui = Ui { fb: null_mut(), scr: null_mut(), input: None, img: null_mut(), timer: null_mut(), dsc: ImgDsc { header: 0, data_size: 0, data: null() } };
+ 
+ fn ui() -> &'static mut Ui {
+     unsafe { &mut *addr_of_mut!(UI) }
+@@ -96,12 +76,10 @@ pub fn preload(view_id: u32) -> i32 {
+ // returns the screen; the image starts hidden under the menu
+ pub fn layout(data: *mut c_void, input: Cb, tick: Cb) -> Obj {
+     let u = ui();
+-    u.disp = unsafe { *(data as *const Obj) };
+-    let scr = stock!(LV_DISP_GET_SCR_ACT, fn(Obj) -> Obj)(u.disp);
+-    u.front = 0;
+-    u.dsc[0] = frame_image(u.fb);
++    let scr = stock!(LV_DISP_GET_SCR_ACT, fn(*mut c_void) -> Obj)(unsafe { *(data as *const *mut c_void) });
++    u.dsc = ImgDsc { header: CF_TRUE_COLOR | (W as u32) << 10 | (H as u32) << 21, data_size: FB_BYTES, data: u.fb };
+     u.img = stock!(LV_IMG_CREATE, fn(Obj) -> Obj)(scr);
+-    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc[0]);
++    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc);
+     stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(u.img, FLAG_CLICKABLE | FLAG_HIDDEN);
+     // a KNOB filter also registers the image as the display's knob object (crown events), docs/recon.md
+     for filter in [PRESSED, RELEASED, KNOB] {
+@@ -110,10 +88,12 @@ pub fn layout(data: *mut c_void, input: Cb, tick: Cb) -> Obj {
      // 10 ms: at 20 ms, 4-10 % of agent-glow's presents (33 ms frames) were merged into the next flush
      u.timer = stock!(LV_TIMER_CREATE, fn(Cb, u32, *mut c_void) -> *mut c_void)(tick, 10, null_mut());
      (u.scr, u.input) = (scr, Some(input));
 +    #[cfg(feature = "wp3")]
-+    crate::status::attach(u.img);
+     crate::status::attach(u.img);
      scr
  }
  
 +#[cfg(feature = "wp3")]
-+pub fn image() -> Obj {
-+    ui().img
-+}
-+
- pub fn screen() -> Obj {
-     ui().scr
+ pub fn image() -> Obj {
+     ui().img
  }
-@@ -129,6 +136,8 @@ pub fn delete() {
+@@ -156,41 +136,16 @@ pub fn delete() {
      if !u.img.is_null() {
          stock!(LV_OBJ_DEL, fn(Obj))(u.img);
      }
 +    #[cfg(feature = "wp3")]
-+    crate::status::detach();
+     crate::status::detach();
      unsafe { heap::free(FB, u.fb) };
      u.fb = null_mut();
+-    u.disp = null_mut();
      u.scr = null_mut();
+     u.input = None;
+     u.img = null_mut();
+     u.timer = null_mut();
+ }
+ 
+-/// Installs a complete frame once the GPU has finished with the current source.
+-/// If the wait fails, returns the submitted buffer without changing the source.
+-#[cfg(not(feature = "wp3"))]
+-pub fn swap_frame(back: *mut u8, release: impl FnOnce(*mut u8)) {
+-    crate::plat::load::sync_psram(back, FB_BYTES);
+-    if stock!(VG_LITE_FINISH, fn() -> i32)() != 0 {
+-        release(back);
+-        return;
+-    }
+-
+-    let (old, disp, img, source) = {
+-        let u = ui();
+-        let old = core::mem::replace(&mut u.fb, back);
+-        u.front ^= 1;
+-        // Keep the installed descriptor unchanged until it has been detached.
+-        u.dsc[u.front] = frame_image(back);
+-        (old, u.disp, u.img, &raw const u.dsc[u.front])
+-    };
+-    stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(img, source);
+-    let bounds = [0, 0, W as i32 - 1, H as i32 - 1];
+-    stock!(LV_OBJ_INVALIDATE_AREA, fn(Obj, *const i32))(img, bounds.as_ptr());
+-    release(old);
+-    stock!(LV_REFR_NOW, fn(Obj))(disp);
+-}
+-
+ pub fn invalidate() {
+     flush(gfx::FULL);
+ }
 diff --git a/fw/wp3-stub/src/ble.rs b/fw/wp3-stub/src/ble.rs
 index eaa3e8f..9a81519 100644
 --- a/fw/wp3-stub/src/ble.rs
@@ -1776,11 +2074,269 @@ index eaa3e8f..9a81519 100644
      }
  }
  
+diff --git a/fw/wp3-stub/src/card.rs b/fw/wp3-stub/src/card.rs
+new file mode 100644
+index 0000000..48918af
+--- /dev/null
++++ b/fw/wp3-stub/src/card.rs
+@@ -0,0 +1,218 @@
++// App widget on the Watch 3 Pro's cards left of the face (WP2: fw/wp2-stub/src/card.rs, docs/recon.md "Widget
++// cards"). The stock registry `wgt_reg` (0x1021BEA0) has 24 dense ids and no free one, so `wp2apps firmware` copies
++// it after the stub with this entry appended as id ID (24) and repoints its only reader (literal 0x1009499C, bound
++// `cmp r0, #0x17` at 0x1009498C). The card layout (0x10094B..): container sized by class from 0x10201E04 (3 = wide
++// 374×180, radius 38), `user_data` (+0x10) = the card entry's u16 param, a SHORT_CLICKED callback (0x101CD003) that
++// opens a view id below 0x118 and tail-calls anything above with r0 = the container; then create and update.
++// param 0 is "Apps" (opens the menu), N the app in slot N - 1: its record title and value, or its package name.
++// Text only for now: a `columns` record shows the package name.
++use core::mem::transmute;
++use core::ptr::null_mut;
++use wp2_core::layout::{slot_path, widget_path, SLOTS, WIDGET_REC, WIDGET_TITLE};
++use wp2_core::model::WP3 as M;
++use wp2_core::pkg::HEADER_SIZE;
++use wp2_core::widget::{card, Card, REC_MAX};
++
++use crate::fs::{self, File};
++
++/// the stock ids end at 23
++pub const ID: u8 = 24;
++/// size class 3: 374×180 (stock table 0x10201E04)
++const WIDE: u8 = 3;
++const W: i32 = 374;
++const H: i32 = 180;
++const PAD: i32 = 28;
++
++const STYLE_BG_COLOR: u32 = 0x20;
++const STYLE_TEXT_COLOR: u32 = 0x55;
++const STYLE_TEXT_FONT: u32 = 0x57;
++const LONG_DOT: u32 = 1;
++/// clicks on the labels reach the container and its stock tap handler
++const EVENT_BUBBLE: u32 = 0x4000;
++/// the stock card grey (WP2 emulator frames; to check against a WP3 stock tile)
++const CARD_BG: u32 = 0x2966;
++const WHITE: u32 = 0xFFFF;
++const GREY: u32 = 0x9CF3;
++const USER_DATA: usize = M.lv_obj_user_data as usize;
++const TEXT: &[u8] = b"Apps\0";
++
++type Obj = *mut u8;
++
++macro_rules! stock {
++    ($addr:expr, fn($($t:ty),*) -> $r:ty) => {
++        unsafe { transmute::<usize, extern "C" fn($($t),*) -> $r>($addr as usize) }
++    };
++}
++
++/// A wgt_reg entry: {u8 id, u8 size class, u16 state size, u32 scene, u32 tap action, 5 callbacks} (same on WP3).
++#[repr(C)]
++pub struct WgtReg {
++    id: u8,
++    class: u8,
++    state: u16,
++    scene: u32,
++    tap: extern "C" fn(Obj),
++    delete: extern "C" fn(*mut Ctx) -> i32,
++    create: extern "C" fn(*mut Ctx) -> i32,
++    update: extern "C" fn(*mut Ctx) -> i32,
++    focus: extern "C" fn(*mut Ctx, u32) -> i32,
++    reload: extern "C" fn(*mut Ctx, u32) -> i32,
++}
++
++unsafe impl Sync for WgtReg {}
++
++/// The card view's widget record: container at +0x10, state at +0x14, id at +0x18 (layout stores at view +0x38..).
++#[repr(C)]
++pub struct Ctx {
++    presenter: [u32; 4],
++    obj: Obj,
++    state: *mut State,
++    id: u16,
++}
++
++#[repr(C)]
++pub struct State {
++    font: [u32; 16],
++    font_open: u32,
++    objs: [Obj; 2],
++}
++
++pub static WIDGET: WgtReg = WgtReg {
++    id: ID,
++    class: WIDE,
++    state: size_of::<State>() as u16,
++    scene: 0,
++    tap,
++    delete,
++    create,
++    update,
++    focus,
++    reload,
++};
++
++fn style(obj: Obj, prop: u32, value: u32) {
++    stock!(M.lv_obj_set_local_style_prop, fn(Obj, u32, u32, u32) -> ())(obj, prop, value, 0)
++}
++
++fn param(obj: Obj) -> u16 {
++    unsafe { (obj.add(USER_DATA) as *const u16).read_unaligned() }
++}
++
++fn label(parent: Obj, font: u32, text: *const u8, color: u32, y: i32, h: i32) -> Obj {
++    let l = stock!(M.lv_label_create, fn(Obj) -> Obj)(parent);
++    if l.is_null() {
++        return l;
++    }
++    stock!(M.lv_obj_add_flag, fn(Obj, u32) -> ())(l, EVENT_BUBBLE);
++    if font != 0 {
++        style(l, STYLE_TEXT_FONT, font);
++    }
++    style(l, STYLE_TEXT_COLOR, color);
++    stock!(M.lv_label_set_long_mode, fn(Obj, u32) -> ())(l, LONG_DOT);
++    stock!(M.lv_label_set_text, fn(Obj, *const u8) -> ())(l, text);
++    stock!(M.lv_obj_set_pos, fn(Obj, i32, i32) -> ())(l, PAD, y);
++    stock!(M.lv_obj_set_size, fn(Obj, i32, i32) -> ())(l, W - 2 * PAD, h);
++    l
++}
++
++/// up to `buf.len()` bytes of `path`, how many were read (0 if it is missing)
++fn read_upto(path: &[u8], buf: &mut [u8]) -> usize {
++    let mut file: File = [0; core::mem::size_of::<File>()];
++    if fs::open(&mut file, path, fs::READ) < 0 {
++        return 0;
++    }
++    let mut done = 0;
++    while done < buf.len() {
++        let n = fs::read(&mut file, &mut buf[done..]);
++        if n <= 0 {
++            break;
++        }
++        done += n as usize;
++    }
++    fs::close(&mut file);
++    done
++}
++
++extern "C" fn create(ctx: *mut Ctx) -> i32 {
++    let ctx = unsafe { &mut *ctx };
++    if ctx.obj.is_null() || ctx.state.is_null() {
++        return 0;
++    }
++    let s = unsafe { &mut *ctx.state };
++    // zeroed state is only confirmed on the WP2; delete() frees every non-null obj
++    s.objs = [null_mut(); 2];
++    style(ctx.obj, STYLE_BG_COLOR, CARD_BG);
++    s.font_open = (stock!(M.lvgl_bitmap_font_open, fn(*mut u32, u32) -> i32)(s.font.as_mut_ptr(), M.font_32m) == 0) as u32;
++    let font = if s.font_open != 0 { s.font.as_ptr() as u32 } else { 0 };
++    let line = if font != 0 { unsafe { *(font as *const i32).add(2) } } else { 40 }.clamp(1, H / 2);
++    let slot = param(ctx.obj).wrapping_sub(1);
++    if slot >= u16::from(SLOTS) {
++        s.objs[0] = label(ctx.obj, font, TEXT.as_ptr(), WHITE, (H - line) / 2, line);
++        return 0;
++    }
++    let slot = slot as u8;
++    let mut rec = [0u8; REC_MAX + 1];
++    let n = read_upto(&widget_path(slot), &mut rec);
++    let at = match card(&rec[..n]) {
++        Some(Card::Text(at)) => {
++            rec[at + WIDGET_TITLE - 1] = 0;
++            rec[at + WIDGET_REC] = 0;
++            Some(at)
++        }
++        _ => None,
++    };
++    let top = (H - 2 * line - 8) / 2;
++    if let Some(at) = at {
++        s.objs[0] = label(ctx.obj, font, rec[at..].as_ptr(), GREY, top, line);
++        s.objs[1] = label(ctx.obj, font, rec[at + WIDGET_TITLE..].as_ptr(), WHITE, top + line + 8, line);
++    } else {
++        // the package name (header +8, 24 bytes NUL-padded), "Apps" without a package
++        let mut head = [0u8; HEADER_SIZE];
++        let name: *const u8 = if read_upto(&slot_path(slot, false), &mut head) == HEADER_SIZE {
++            head[8 + WIDGET_TITLE - 1] = 0;
++            head[8..].as_ptr()
++        } else {
++            TEXT.as_ptr()
++        };
++        s.objs[0] = label(ctx.obj, font, name, WHITE, (H - line) / 2, line);
++    }
++    0
++}
++
++// Children go before the font they use; the stock then frees the state and deletes the container.
++extern "C" fn delete(ctx: *mut Ctx) -> i32 {
++    let ctx = unsafe { &mut *ctx };
++    if ctx.state.is_null() {
++        return 0;
++    }
++    let s = unsafe { &mut *ctx.state };
++    for obj in s.objs.iter_mut().rev() {
++        if !obj.is_null() {
++            stock!(M.lv_obj_del, fn(Obj) -> ())(*obj);
++            *obj = null_mut();
++        }
++    }
++    if s.font_open != 0 {
++        stock!(M.lvgl_bitmap_font_close, fn(*mut u32) -> ())(s.font.as_mut_ptr());
++        s.font_open = 0;
++    }
++    0
++}
++
++// r0 = the container: the loader takes `launch` at LAYOUT and starts that slot instead of showing the menu
++extern "C" fn tap(obj: Obj) {
++    crate::ble::ram().launch = param(obj).min(u16::from(SLOTS)) as u8;
++    stock!(M.view_open, fn(u32, u32) -> i32)(M.menu_view, 0);
++}
++
++extern "C" fn update(_ctx: *mut Ctx) -> i32 {
++    0
++}
++
++extern "C" fn focus(_ctx: *mut Ctx, _on: u32) -> i32 {
++    0
++}
++
++extern "C" fn reload(_ctx: *mut Ctx, _arg: u32) -> i32 {
++    0
++}
 diff --git a/fw/wp3-stub/src/main.rs b/fw/wp3-stub/src/main.rs
-index c6e042c..9a76b2f 100644
+index c6e042c..1903554 100644
 --- a/fw/wp3-stub/src/main.rs
 +++ b/fw/wp3-stub/src/main.rs
-@@ -83,6 +83,8 @@ extern "C" fn wp3_boot_c() {
+@@ -7,6 +7,7 @@
+ // (StubRam in the top 4 KiB of the ResFbHeap, which the patch shrinks by that much) and the install channel (ble.rs).
+ mod applist;
+ mod ble;
++mod card;
+ mod fs;
+ mod menu;
+ 
+@@ -33,6 +34,8 @@ pub struct Header {
+     boot: unsafe extern "C" fn(),
+     /// version 3: replaces `bl read_payload` at `ble_call` (ble.rs)
+     ble: unsafe extern "C" fn(),
++    /// version 4: the app widget's wgt_reg entry (card.rs), appended to a copy of the stock registry as id 24
++    widget: &'static card::WgtReg,
+ }
+ 
+ unsafe impl Sync for Header {}
+@@ -41,7 +44,7 @@ unsafe impl Sync for Header {}
+ #[unsafe(link_section = ".header")]
+ pub static HEADER: Header = Header {
+     magic: *b"WP3S",
+-    version: 3,
++    version: 4,
+     wf_boot: wp3_wf_boot,
+     wf_saved: wp3_wf_saved,
+     power_down: wp3_power_down,
+@@ -53,6 +56,7 @@ pub static HEADER: Header = Header {
+     view_name: &menu::NAME,
+     boot: wp3_boot,
+     ble: ble::wp3_ble_default,
++    widget: &card::WIDGET,
+ };
+ 
+ const HEAP_INIT_LO: u32 = model::WP3.stock_heap_init & 0xFFFF;
+@@ -83,6 +87,8 @@ extern "C" fn wp3_boot_c() {
      ram.magic = 0x5750_3353; // "WP3S"
      ram.running_slot = 0xFF;
      ram.api = 1;

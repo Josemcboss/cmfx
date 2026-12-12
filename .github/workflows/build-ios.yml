@@ -47,12 +47,12 @@ jobs:
         run: bash ios/WABridge/build.sh
       - name: XcodeGen
         run: brew install xcodegen xcbeautify
-      # the Watch 3 Pro App Loader, built from source (no binaries in the repo): upstream's port plus ios/wp3-loader.patch (font32M path, app files, vibration, speaker, mic, GPS, status bar, phone media keys; the stub phone channel is in it too)
+      # the Watch 3 Pro App Loader, built from source (no binaries in the repo): upstream's port plus ios/wp3-loader.patch (font32M path, app files, vibration, speaker, mic, GPS, status bar, phone media keys; the stub phone channel and card widget are in it too)
       - name: Watch 3 Pro App Loader
         run: |
           sdk="$RUNNER_TEMP/wp3-sdk"
           git clone -q https://github.com/fmctools/cmf-watch-sdk "$sdk"
-          git -C "$sdk" checkout -q eecc4a59e751e089332f98818bea44efa7dfb61d
+          git -C "$sdk" checkout -q 4452f41902dcd4a39e8cd918e5d1d190f6e9ff2b
           git -C "$sdk" apply "$GITHUB_WORKSPACE/ios/wp3-loader.patch"
           (cd "$sdk/fw" && rustup target add thumbv7em-none-eabi && rustup component add llvm-tools &&
             cargo build --release -p wp2-loader --features wp3 --target-dir target/wp3)
